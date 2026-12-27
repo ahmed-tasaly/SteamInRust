@@ -380,7 +380,7 @@ impl Extension for Inventory {
                 egui::Popup::from_toggle_button_response(&r)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .width(520.0)
-                    .show(|ui| self.tag_filters(ui, &t, &inv.items));
+                    .show(|ui| w::menu_panel(ui, &t, |ui| self.tag_filters(ui, &t, &inv.items)));
                 if w::chip(ui, &t, &format!("{}  {}", icons::COINS, t!("Show prices")), self.show_prices).on_hover_text(t!("Look up each item's market price (a few per second, so Steam doesn't block it)")).clicked() {
                     self.show_prices = !self.show_prices;
                 }

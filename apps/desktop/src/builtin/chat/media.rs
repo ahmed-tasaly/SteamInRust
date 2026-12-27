@@ -344,10 +344,10 @@ pub(crate) fn confirm(ui: &mut Ui, t: &Theme, out: &mut Outgoing) -> Option<Answ
     let screen = ui.ctx().content_rect();
     let mut answer = None;
     let tex = out.texture(ui.ctx());
-    let modal = egui::Modal::new(egui::Id::unique("chat-send-picture")).show(ui.ctx(), |ui| {
+    let modal = crate::client_look::modal(t, egui::Id::unique("chat-send-picture")).show(ui.ctx(), |ui| {
         let max = vec2((screen.width() - 96.0).clamp(200.0, 560.0), (screen.height() - 220.0).clamp(120.0, 420.0));
         ui.set_width(max.x);
-        ui.label(w::heading_s(t, t!("Send this picture?"), t.text));
+        crate::client_look::title(ui, t, w::heading_s(t, t!("Send this picture?"), t.text));
         ui.add_space(t.spacing.sm);
         match &tex {
             Some(tex) => {
@@ -365,11 +365,11 @@ pub(crate) fn confirm(ui: &mut Ui, t: &Theme, out: &mut Outgoing) -> Option<Answ
             ui.label(w::body_s(t, name.to_string_lossy(), t.text_dim));
         }
         ui.add_space(t.spacing.md);
-        ui.horizontal(|ui| {
-            if w::button(ui, t, Some(icons::SEND), t!("Send"), w::Kind::Primary, w::Size::Sm).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        crate::client_look::button_row(ui, t, |ui| {
+            if crate::client_look::action(ui, t, Some(icons::SEND), t!("Send"), w::Kind::Primary, w::Size::Sm).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 answer = Some(Answer::Send);
             }
-            if w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Sm).clicked() {
+            if crate::client_look::action(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Sm).clicked() {
                 answer = Some(Answer::Cancel);
             }
         });
@@ -382,13 +382,18 @@ pub(crate) fn confirm(ui: &mut Ui, t: &Theme, out: &mut Outgoing) -> Option<Answ
 
 /// A picture file, at most 960 pixels wide or tall.
 pub(crate) fn decode_small(path: &Path) -> Option<ColorImage> {
+    decode_within(path, 960)
+}
+
+/// A picture file, at most `side` pixels wide or tall.
+pub(crate) fn decode_within(path: &Path, side: u32) -> Option<ColorImage> {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(16384);
     limits.max_image_height = Some(16384);
     limits.max_alloc = Some(256 << 20);
     let mut reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
     reader.limits(limits);
-    let img = reader.decode().ok()?.thumbnail(960, 960).to_rgba8();
+    let img = reader.decode().ok()?.thumbnail(side, side).to_rgba8();
     let size = [img.width() as usize, img.height() as usize];
     Some(ColorImage::from_rgba_unmultiplied(size, img.as_raw()))
 }

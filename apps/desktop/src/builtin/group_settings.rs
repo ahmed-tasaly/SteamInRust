@@ -275,7 +275,7 @@ impl Admin {
             ui.close();
         }
         let Some(a) = admin_of(ctx, group) else {
-            ui.label(w::body_s(t, t!("Loading…"), t.text_faint));
+            w::menu_note(ui, t, w::body_s(t, t!("Loading…"), t.text_faint));
             return;
         };
         if who == me {
@@ -283,13 +283,24 @@ impl Admin {
         }
         let p = a.perms_of(me);
         let owner = who == a.owner;
-        ui.separator();
-        ui.label(w::body_s(t, t!("Manage"), t.text_dim));
+        w::menu_line(ui, t);
+        w::menu_note(ui, t, w::body_s(t, t!("Manage"), t.text_dim));
         let has = a.roles_of(who);
         for role in a.sorted_roles().into_iter().filter(|r| r.id != a.default_role) {
             let mut on = has.contains(&role.id);
             let ok = p.assign_roles && !owner;
-            let r = ui.add_enabled_ui(ok, |ui| w::check(ui, t, &mut on, role.name.as_str())).inner;
+            // The client's menus tick a chosen row.
+            let r = ui.add_enabled_ui(ok, |ui| {
+                if !w::client_menus(t) {
+                    return w::check(ui, t, &mut on, role.name.as_str());
+                }
+                let mut r = w::menu_item(ui, t, if on { icons::CHECK } else { "" }, &role.name);
+                if r.clicked() {
+                    r.mark_changed();
+                    on = !on;
+                }
+                r
+            }).inner;
             if allowed(r, ok, &if owner { t!("The owner has every permission").to_string() } else { no_right(t!("Assign roles").as_ref()) }).changed() {
                 Self::send(ctx, group, if on { AdminOp::AddRole { steam_id: who, role: role.id } } else { AdminOp::RemoveRole { steam_id: who, role: role.id } });
             }
@@ -301,7 +312,7 @@ impl Admin {
             Self::send(ctx, group, AdminOp::MakeAdmin { steam_id: who, name: t!("Admin").to_string() });
             ui.close();
         }
-        ui.separator();
+        w::menu_line(ui, t);
         let ok = p.kick && !owner;
         let why = if owner { t!("The owner can't be removed").to_string() } else { no_right(t!("Kick members").as_ref()) };
         if allowed(ui.add_enabled_ui(ok, |ui| w::menu_item_tinted(ui, t, icons::SIGN_OUT, t!("Kick…"), Some(t.danger))).inner, ok, &why).clicked() {
@@ -336,7 +347,8 @@ impl Admin {
     }
 
     fn modal<R>(ui: &Ui, t: &Theme, id: &str, width: f32, add: impl FnOnce(&mut Ui) -> R) -> (R, bool) {
-        let r = egui::Modal::new(egui::Id::unique(("group-admin", id))).frame(w::component_frame(t, &t.components.settings_group).inner_margin(Margin::same(t.spacing.xl as i8))).show(ui.ctx(), |ui| {
+        let frame = if w::client_menus(t) { crate::client_look::dialog_frame(t) } else { w::component_frame(t, &t.components.settings_group).inner_margin(Margin::same(t.spacing.xl as i8)) };
+        let r = egui::Modal::new(egui::Id::unique(("group-admin", id))).frame(frame).show(ui.ctx(), |ui| {
             ui.set_width(t.dense(width));
             add(ui)
         });
@@ -348,7 +360,7 @@ impl Admin {
     fn title(ui: &mut Ui, t: &Theme, title: &str) -> bool {
         let mut close = false;
         ui.horizontal(|ui| {
-            ui.label(w::heading_m(t, title, t.text));
+            crate::client_look::title(ui, t, w::heading_m(t, title, t.text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 close = w::icon_button(ui, t, icons::X, t!("Close"), false, 0).clicked();
             });
@@ -398,7 +410,7 @@ impl Admin {
             ui.add_space(t.spacing.xl);
             ui.with_layout(Layout::top_down(Align::Center), |ui| {
                 ui.spacing_mut().interact_size.x = ui.available_width();
-                if w::button(ui, t, None, t!("Close"), w::Kind::Primary, w::Size::Md).clicked() {
+                if crate::client_look::action(ui, t, None, t!("Close"), w::Kind::Primary, w::Size::Md).clicked() {
                     keep = false;
                 }
             });
@@ -431,7 +443,7 @@ impl Admin {
                 let width = ui.available_width() - t.dense(120.0) - t.spacing.sm;
                 ui.add_enabled_ui(false, |ui| w::text_input(ui, t, &mut shown, "", width, 1));
                 let ok = link.is_some();
-                if ui.add_enabled_ui(ok, |ui| w::button(ui, t, Some(icons::COPY), t!("Copy"), w::Kind::Primary, w::Size::Md)).inner.clicked() {
+                if ui.add_enabled_ui(ok, |ui| crate::client_look::action(ui, t, Some(icons::COPY), t!("Copy"), w::Kind::Primary, w::Size::Md)).inner.clicked() {
                     ui.ctx().copy_text(link.clone().unwrap_or_default());
                     ctx.toast(t!("Link copied"));
                 }
@@ -458,14 +470,14 @@ impl Admin {
                 let n = picked.len();
                 let label = if n > 1 { t!("Invite ({n})", n = n).to_string() } else { t!("Invite").to_string() };
                 cols[0].with_layout(Layout::top_down_justified(Align::Center), |ui| {
-                    if ui.add_enabled_ui(n > 0, |ui| w::button(ui, t, Some(icons::USER_PLUS), &label, w::Kind::Primary, w::Size::Md)).inner.clicked() {
+                    if ui.add_enabled_ui(n > 0, |ui| crate::client_look::action(ui, t, Some(icons::USER_PLUS), &label, w::Kind::Primary, w::Size::Md)).inner.clicked() {
                         for id in std::mem::take(picked) {
                             Self::send(ctx, g.id, AdminOp::InviteFriend { steam_id: id, room: 0 });
                         }
                     }
                 });
                 cols[1].with_layout(Layout::top_down_justified(Align::Center), |ui| {
-                    if w::button(ui, t, None, t!("Close"), w::Kind::Secondary, w::Size::Md).clicked() {
+                    if crate::client_look::action(ui, t, None, t!("Close"), w::Kind::Secondary, w::Size::Md).clicked() {
                         keep = false;
                     }
                 });
@@ -566,7 +578,7 @@ impl Admin {
                 let (r, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
                 super::paint_group_avatar(ui, t, g, name, r);
                 ui.add_space(t.spacing.sm);
-                let b = ui.add_enabled_ui(can, |ui| w::button(ui, t, Some(icons::IMAGE), t!("Change icon"), w::Kind::Secondary, w::Size::Md)).inner;
+                let b = ui.add_enabled_ui(can, |ui| crate::client_look::action(ui, t, Some(icons::IMAGE), t!("Change icon"), w::Kind::Secondary, w::Size::Md)).inner;
                 if allowed(b, can, &why).clicked() {
                     if let Some(path) = rfd::FileDialog::new().add_filter(&*t!("Pictures"), &["png", "jpg", "jpeg", "gif"]).pick_file() {
                         Self::send(ctx, g.id, AdminOp::SetAvatar { path });
@@ -590,7 +602,7 @@ impl Admin {
                 if can && changed {
                     ui.add_space(t.spacing.sm);
                     ui.horizontal(|ui| {
-                        if w::button(ui, t, Some(icons::CHECK), t!("Save"), w::Kind::Primary, w::Size::Md).clicked() {
+                        if crate::client_look::action(ui, t, Some(icons::CHECK), t!("Save"), w::Kind::Primary, w::Size::Md).clicked() {
                             if let Some(n) = s.name.take().filter(|n| n.trim() != g.name && !n.trim().is_empty()) {
                                 Self::send(ctx, g.id, AdminOp::Rename { name: n.trim().to_string() });
                             }
@@ -598,7 +610,7 @@ impl Admin {
                                 Self::send(ctx, g.id, AdminOp::SetTagline { tagline: x.trim().to_string() });
                             }
                         }
-                        if w::button(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md).clicked() {
+                        if crate::client_look::action(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md).clicked() {
                             s.name = None;
                             s.tagline = None;
                         }
@@ -619,12 +631,12 @@ impl Admin {
             let r = ui.add_enabled_ui(can, |ui| w::text_input(ui, t, &mut s.new_text, t!("New channel name").as_ref(), width - t.dense(110.0), 1)).inner;
             allowed(r, can, &why);
             let ok = can && !s.new_text.trim().is_empty();
-            let b = ui.add_enabled_ui(ok, |ui| w::button(ui, t, Some(icons::PLUS), t!("Create"), w::Kind::Secondary, w::Size::Md)).inner;
+            let b = ui.add_enabled_ui(ok, |ui| crate::client_look::action(ui, t, Some(icons::PLUS), t!("Create"), w::Kind::Secondary, w::Size::Md)).inner;
             if allowed(b, can, &why).clicked() {
                 Self::send(ctx, g.id, AdminOp::CreateRoom { name: s.new_text.trim().to_string(), voice: false });
                 s.new_text.clear();
             }
-            let b = ui.add_enabled_ui(ok, |ui| w::button(ui, t, Some(icons::MICROPHONE), t!("Create new voice channel"), w::Kind::Secondary, w::Size::Md)).inner;
+            let b = ui.add_enabled_ui(ok, |ui| crate::client_look::action(ui, t, Some(icons::MICROPHONE), t!("Create new voice channel"), w::Kind::Secondary, w::Size::Md)).inner;
             if allowed(b, can, &why).clicked() {
                 Self::send(ctx, g.id, AdminOp::CreateRoom { name: s.new_text.trim().to_string(), voice: true });
                 s.new_text.clear();
@@ -648,10 +660,10 @@ impl Admin {
                         if let Some((id, draft)) = &mut s.renaming {
                             if *id == r.id {
                                 w::text_input(ui, t, draft, &r.name, t.dense(240.0), 1);
-                                if w::button(ui, t, Some(icons::CHECK), t!("Save"), w::Kind::Primary, w::Size::Sm).clicked() && !draft.trim().is_empty() {
+                                if crate::client_look::action(ui, t, Some(icons::CHECK), t!("Save"), w::Kind::Primary, w::Size::Sm).clicked() && !draft.trim().is_empty() {
                                     Self::send(ctx, g.id, AdminOp::RenameRoom { room: r.id, name: draft.trim().to_string() });
                                     s.renaming = None;
-                                } else if w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                                } else if crate::client_look::action(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Sm).clicked() {
                                     s.renaming = None;
                                 }
                                 return;
@@ -673,11 +685,11 @@ impl Admin {
                                 let after = if i >= 2 { list[i - 2].id } else { 0 };
                                 Self::send(ctx, g.id, AdminOp::MoveRoom { room: r.id, after });
                             }
-                            let b = ui.add_enabled_ui(can, |ui| w::button(ui, t, None, t!("Delete"), w::Kind::Ghost, w::Size::Sm)).inner;
+                            let b = ui.add_enabled_ui(can, |ui| crate::client_look::action(ui, t, None, t!("Delete"), w::Kind::Ghost, w::Size::Sm)).inner;
                             if allowed(b, can, &why).clicked() {
                                 self.confirm = Some((g.id, Confirm::DeleteRoom(r.id, r.name.clone())));
                             }
-                            let b = ui.add_enabled_ui(can, |ui| w::button(ui, t, None, t!("Rename"), w::Kind::Ghost, w::Size::Sm)).inner;
+                            let b = ui.add_enabled_ui(can, |ui| crate::client_look::action(ui, t, None, t!("Rename"), w::Kind::Ghost, w::Size::Sm)).inner;
                             if allowed(b, can, &why).clicked() {
                                 s.renaming = Some((r.id, r.name.clone()));
                             }
@@ -698,7 +710,7 @@ impl Admin {
                 s.role = None;
                 return;
             };
-            if w::button(ui, t, Some(icons::CARET_LEFT), t!("Back to permissions"), w::Kind::Ghost, w::Size::Sm).clicked() {
+            if crate::client_look::action(ui, t, Some(icons::CARET_LEFT), t!("Back to permissions"), w::Kind::Ghost, w::Size::Sm).clicked() {
                 s.role = None;
                 s.role_name = None;
             }
@@ -712,12 +724,12 @@ impl Admin {
                 } else {
                     let draft = s.role_name.get_or_insert_with(|| role.name.clone());
                     w::text_input(ui, t, draft, &role.name, t.dense(300.0), 1);
-                    if draft.trim() != role.name && !draft.trim().is_empty() && w::button(ui, t, Some(icons::CHECK), t!("Save"), w::Kind::Primary, w::Size::Md).clicked() {
+                    if draft.trim() != role.name && !draft.trim().is_empty() && crate::client_look::action(ui, t, Some(icons::CHECK), t!("Save"), w::Kind::Primary, w::Size::Md).clicked() {
                         Self::send(ctx, a.group, AdminOp::RenameRole { role: role.id, name: draft.trim().to_string() });
                         s.role_name = None;
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if w::button(ui, t, Some(icons::TRASH), t!("Delete role"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                        if crate::client_look::action(ui, t, Some(icons::TRASH), t!("Delete role"), w::Kind::Ghost, w::Size::Sm).clicked() {
                             self.confirm = Some((a.group, Confirm::DeleteRole(role.id, role.name.clone())));
                         }
                     });
@@ -801,14 +813,14 @@ impl Admin {
         ui.horizontal(|ui| {
             if let Some(draft) = &mut s.new_role {
                 w::text_input(ui, t, draft, t!("New role name").as_ref(), t.dense(260.0), 1);
-                if w::button(ui, t, Some(icons::CHECK), t!("Create"), w::Kind::Primary, w::Size::Md).clicked() && !draft.trim().is_empty() {
+                if crate::client_look::action(ui, t, Some(icons::CHECK), t!("Create"), w::Kind::Primary, w::Size::Md).clicked() && !draft.trim().is_empty() {
                     Self::send(ctx, a.group, AdminOp::CreateRole { name: draft.trim().to_string() });
                     s.new_role = None;
-                } else if w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked() {
+                } else if crate::client_look::action(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked() {
                     s.new_role = None;
                 }
             } else {
-                let b = ui.add_enabled_ui(mine.edit_roles, |ui| w::button(ui, t, Some(icons::PLUS), t!("Add new role"), w::Kind::Primary, w::Size::Md)).inner;
+                let b = ui.add_enabled_ui(mine.edit_roles, |ui| crate::client_look::action(ui, t, Some(icons::PLUS), t!("Add new role"), w::Kind::Primary, w::Size::Md)).inner;
                 if allowed(b, mine.edit_roles, &why).clicked() {
                     s.new_role = Some(String::new());
                 }
@@ -824,7 +836,7 @@ impl Admin {
             let opts = [(Expiry::Hour, t!("One hour").to_string()), (Expiry::Day, t!("One day").to_string()), (Expiry::Never, t!("Never").to_string())];
             ui.label(w::body_s(t, t!("Expire this link in:").to_uppercase(), t.text_dim));
             ui.add_enabled_ui(can, |ui| w::select(ui, t, &mut s.link_expiry, &opts, t.dense(160.0)));
-            let b = ui.add_enabled_ui(can, |ui| w::button(ui, t, Some(icons::LINK), t!("Create link"), w::Kind::Primary, w::Size::Md)).inner;
+            let b = ui.add_enabled_ui(can, |ui| crate::client_look::action(ui, t, Some(icons::LINK), t!("Create link"), w::Kind::Primary, w::Size::Md)).inner;
             if allowed(b, can, &why).clicked() {
                 Self::send(ctx, g.id, AdminOp::CreateInviteLink { seconds: s.link_expiry.seconds(), room: 0 });
             }
@@ -846,11 +858,11 @@ impl Admin {
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let ok = can || l.creator == me;
-                        let b = ui.add_enabled_ui(ok, |ui| w::button(ui, t, Some(icons::TRASH), t!("Revoke"), w::Kind::Ghost, w::Size::Sm)).inner;
+                        let b = ui.add_enabled_ui(ok, |ui| crate::client_look::action(ui, t, Some(icons::TRASH), t!("Revoke"), w::Kind::Ghost, w::Size::Sm)).inner;
                         if allowed(b, ok, &why).clicked() {
                             Self::send(ctx, g.id, AdminOp::DeleteInviteLink { code: l.code.clone() });
                         }
-                        if w::button(ui, t, Some(icons::COPY), t!("Copy"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                        if crate::client_look::action(ui, t, Some(icons::COPY), t!("Copy"), w::Kind::Secondary, w::Size::Sm).clicked() {
                             ui.ctx().copy_text(l.url());
                             ctx.toast(t!("Link copied"));
                         }
@@ -916,10 +928,10 @@ impl Admin {
             ui.add(egui::Label::new(w::body_m(t, &*body, t.text_dim)).wrap());
             ui.add_space(t.spacing.lg);
             ui.horizontal(|ui| {
-                if w::button(ui, t, None, button.as_ref(), w::Kind::Danger, w::Size::Md).clicked() {
+                if crate::client_look::action(ui, t, None, button.as_ref(), w::Kind::Danger, w::Size::Md).clicked() {
                     answer = Some(true);
                 }
-                if w::button(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md).clicked() {
+                if crate::client_look::action(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md).clicked() {
                     answer = Some(false);
                 }
             });
@@ -966,7 +978,7 @@ impl Admin {
             ui.add_space(t.spacing.md);
             let ok = !self.new_name.trim().is_empty() && !self.creating;
             let label = if self.creating { t!("Creating…") } else { t!("Create group chat") };
-            if ui.add_enabled_ui(ok, |ui| w::button(ui, t, Some(icons::PLUS), &label, w::Kind::Primary, w::Size::Md)).inner.clicked() {
+            if ui.add_enabled_ui(ok, |ui| crate::client_look::action(ui, t, Some(icons::PLUS), &label, w::Kind::Primary, w::Size::Md)).inner.clicked() {
                 self.creating = true;
                 Self::send(ctx, 0, AdminOp::CreateGroup { name: self.new_name.trim().to_string(), invite: self.new_picked.iter().copied().collect() });
             }
@@ -1046,7 +1058,7 @@ fn listed_row(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, note: &str, bu
             person_row(ui, t, ctx, id, false);
             ui.label(w::body_s(t, note, t.text_faint));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let b = ui.add_enabled_ui(can, |ui| w::button(ui, t, None, button, w::Kind::Secondary, w::Size::Sm)).inner;
+                let b = ui.add_enabled_ui(can, |ui| crate::client_look::action(ui, t, None, button, w::Kind::Secondary, w::Size::Sm)).inner;
                 clicked = allowed(b, can, why).clicked();
             });
         });

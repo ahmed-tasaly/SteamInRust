@@ -81,6 +81,7 @@ pub enum WsSort {
     Updated,
     Name,
     Size,
+    LoadOrder,
 }
 
 impl Library {
@@ -96,7 +97,9 @@ impl Library {
         };
         let installed = ctx.local.games.iter().find(|g| g.app_id == app_id).cloned();
         let owned = ctx.state.apps.as_ref().and_then(|a| a.get(&app_id)).cloned();
-        let mut builder = egui::ViewportBuilder::default().with_title(&name).with_inner_size([860.0, 620.0]).with_min_inner_size([700.0, 480.0]);
+        // Child viewports inherit the root viewport's transparency when left
+        // unset, which leaves the macOS title bar see-through; keep it opaque.
+        let mut builder = egui::ViewportBuilder::default().with_transparent(false).with_title(&name).with_inner_size([860.0, 620.0]).with_min_inner_size([700.0, 480.0]);
         // A preview copy keeps it off the screen, shown once it's there;
         // `--props-size=WxH` sets its size (to check narrow windows).
         if crate::app::offscreen() {
@@ -150,7 +153,7 @@ impl Library {
                         PropTab::Updates => self.tab_updates(ui, t, ctx, app_id, installed.as_ref(), owned.as_ref()),
                         PropTab::Files => self.tab_files(ui, t, ctx, app_id, installed.as_ref()),
                         PropTab::Betas => self.tab_betas(ui, t, ctx, app_id, installed.as_ref(), owned.as_ref()),
-                        PropTab::Controller => self.tab_controller(ui, t, app_id),
+                        PropTab::Controller => self.tab_controller(ui, t, ctx, app_id),
                         PropTab::Dlc => self.tab_dlc(ui, t, ctx, app_id, installed.as_ref(), owned.as_ref()),
                         PropTab::Workshop => self.tab_workshop(ui, t, ctx, app_id, installed.as_ref()),
                         PropTab::Privacy => self.tab_privacy(ui, t, app_id),
@@ -186,16 +189,20 @@ impl Library {
         ui.label(w::body_s(t, t!("Steam Cloud keeps your game data the same on every PC."), t.text_dim));
         ui.add_space(6.0);
         w::panel(t).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let full_w = ui.available_width();
+            ui.set_width(full_w);
+            ui.horizontal(|ui| {
                 let s = self.games.entry(app).or_default();
                 let mut on = !s.cloud_off;
-                if w::toggle(ui, t, &mut on).changed() {
-                    s.cloud_off = !on;
-                    changed = true;
-                }
-                ui.with_layout(Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| {
+                let toggle_reserve = t.dense(72.0);
+                ui.allocate_ui_with_layout(vec2((full_w - toggle_reserve).max(120.0), 0.0), Layout::top_down(Align::LEFT), |ui| {
                     ui.add(egui::Label::new(w::body_m(t, t!("Keep saves for “{name}” in sync with Steam Cloud", name = name), t.text)).wrap());
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if w::toggle(ui, t, &mut on).changed() {
+                        s.cloud_off = !on;
+                        changed = true;
+                    }
                 });
             });
         });
@@ -346,6 +353,25 @@ impl Library {
 
     fn tab_general(&mut self, ui: &mut Ui, t: &Theme, app: AppId, owned: Option<&OwnedApp>) {
         let s = self.settings_mut(app);
+        let launch_choices = owned.map(Self::launch_options).unwrap_or_default();
+        if launch_choices.len() > 1 {
+            section(ui, t, t!("Selected launch option"), t!("Choose which game launch configuration to use."), |ui| {
+                let current = s
+                    .launch_index
+                    .and_then(|idx| launch_choices.iter().find(|(i, _)| *i == idx).map(|(_, l)| l.clone()))
+                    .unwrap_or_else(|| t!("Default").to_string());
+                w::combo(ui, t, ("game-launch-opt", app), &current, Some(ui.available_width().min(360.0)), |ui| {
+                    if w::option(ui, t, s.launch_index.is_none(), t!("Default")) {
+                        s.launch_index = None;
+                    }
+                    for (idx, label) in &launch_choices {
+                        if w::option(ui, t, s.launch_index == Some(*idx), label) {
+                            s.launch_index = Some(*idx);
+                        }
+                    }
+                });
+            });
+        }
         section(ui, t, t!("Launch options"), t!("Extra arguments added when the game starts."), |ui| {
             ui.add(egui::TextEdit::singleline(&mut s.args).hint_text("-novid -fullscreen").desired_width(f32::INFINITY).margin(vec2(10.0, 8.0))).with_edit_menu();
         });
@@ -361,10 +387,14 @@ impl Library {
         if !langs.is_empty() {
             section(ui, t, t!("Language"), t!("Which language to download for this game."), |ui| {
                 let current = if s.language.is_empty() { t!("Same as SteamInRust").to_string() } else { s.language.clone() };
-                egui::ComboBox::from_id_salt(("game-lang", app)).selected_text(current).width(ui.available_width().min(240.0)).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut s.language, String::new(), t!("Same as SteamInRust"));
+                w::combo(ui, t, ("game-lang", app), &current, Some(ui.available_width().min(240.0)), |ui| {
+                    if w::option(ui, t, s.language.is_empty(), t!("Same as SteamInRust")) {
+                        s.language.clear();
+                    }
                     for l in &langs {
-                        ui.selectable_value(&mut s.language, l.clone(), l);
+                        if w::option(ui, t, s.language == *l, l) {
+                            s.language = l.clone();
+                        }
                     }
                 });
             });
@@ -632,13 +662,17 @@ impl Library {
         });
     }
 
-    fn tab_controller(&mut self, ui: &mut Ui, t: &Theme, app: AppId) {
+    fn tab_controller(&mut self, ui: &mut Ui, t: &Theme, ctx: &Ctx, app: AppId) {
         let s = self.settings_mut(app);
+        let before = s.controller;
         section(ui, t, t!("Steam Input"), t!("Override controller handling for this game."), |ui| {
             for (v, l) in [(0u8, t!("Use the default settings")), (1, t!("Enable Steam Input")), (2, t!("Disable Steam Input"))] {
                 w::radio_value(ui, t, &mut s.controller, v, l);
             }
         });
+        if s.controller != before {
+            self.send_steam_input_settings(ctx);
+        }
     }
 
     fn tab_workshop(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, installed: Option<&InstalledGame>) {
@@ -700,15 +734,47 @@ impl Library {
             }
         }
         let remote = self.props.as_ref().and_then(|p| p.workshop.as_ref()).and_then(|s| s.lock().unwrap().clone()).unwrap_or_default();
+        // Keep load order in sync with installed items.
+        let mut ws_order = self.games.get(&app).map(|g| g.workshop_order.clone()).unwrap_or_default();
+        let mut ws_disabled = self.games.get(&app).map(|g| g.workshop_disabled.clone()).unwrap_or_default();
+        let mut order_dirty = false;
+        let installed_ids: Vec<u64> = items.iter().map(|i| i.id).collect();
+        let prev_len = ws_order.len();
+        ws_order.retain(|id| installed_ids.contains(id));
+        if ws_order.len() != prev_len {
+            order_dirty = true;
+        }
+        for &id in &installed_ids {
+            if !ws_order.contains(&id) {
+                ws_order.push(id);
+                order_dirty = true;
+            }
+        }
         let Some(props) = self.props.as_mut() else { return };
         let title_of = |id: u64| remote.iter().find(|r| r.id == id).map(|r| r.title.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("#{id}"));
 
         // Toolbar: search, sort, select mode.
-        let sorts = [(WsSort::Updated, t!("Recently updated")), (WsSort::Name, t!("Name")), (WsSort::Size, t!("Size"))];
+        let sorts = [
+            (WsSort::Updated, t!("Recently updated")),
+            (WsSort::Name, t!("Name")),
+            (WsSort::Size, t!("Size")),
+            (WsSort::LoadOrder, t!("Load order")),
+        ];
         let sizes = [(0u8, t!("Any size")), (1, t!("Under 100 MB")), (2, t!("100 MB – 1 GB")), (3, t!("Over 1 GB"))];
         let gap = t.spacing.sm;
         let (search_w, select_w) = (220.0, button_w(ui, t, t!("Select")) + 20.0);
-        let one_row = search_w + choices_w(ui, t, &sorts) + choices_w(ui, t, &sizes) + select_w + gap * 4.0 <= ui.available_width();
+        let size_label = sizes.iter().find(|(v, _)| *v == props.ws_size).map(|(_, l)| *l).unwrap_or(t!("Any size"));
+        let size_dd_w = 148.0;
+        let one_row = search_w + choices_w(ui, t, &sorts) + size_dd_w + select_w + gap * 4.0 <= ui.available_width();
+        let mut size_combo = |ui: &mut Ui| {
+            w::combo(ui, t, ("ws-size-filter", app), size_label, Some(size_dd_w), |ui| {
+                for &(val, label) in &sizes {
+                    if w::option(ui, t, props.ws_size == val, label) {
+                        props.ws_size = val;
+                    }
+                }
+            });
+        };
         let mut select = |ui: &mut Ui| {
             let label = if props.ws_selecting { t!("Done") } else { t!("Select") };
             if w::toggle_chip(ui, t, label, &mut props.ws_selecting).changed() && !props.ws_selecting {
@@ -720,7 +786,7 @@ impl Library {
                 ui.spacing_mut().item_spacing.x = gap;
                 w::search(ui, t, &mut props.ws_search, &t!("Search your items"), search_w);
                 w::segmented(ui, t, &mut props.ws_sort, &sorts);
-                w::segmented(ui, t, &mut props.ws_size, &sizes);
+                size_combo(ui);
                 select(ui);
             });
         } else {
@@ -731,9 +797,11 @@ impl Library {
                 select(ui);
             });
             ui.add_space(gap);
-            choices(ui, t, &mut props.ws_sort, &sorts);
-            ui.add_space(gap);
-            choices(ui, t, &mut props.ws_size, &sizes);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(gap, gap);
+                choices(ui, t, &mut props.ws_sort, &sorts);
+                size_combo(ui);
+            });
         }
         let q = props.ws_search.trim().to_lowercase();
         const MB: u64 = 1024 * 1024;
@@ -752,6 +820,34 @@ impl Library {
             WsSort::Updated => shown.sort_by_key(|i| std::cmp::Reverse(i.updated)),
             WsSort::Name => shown.sort_by_key(|i| title_of(i.id).to_lowercase()),
             WsSort::Size => shown.sort_by_key(|i| std::cmp::Reverse(i.size)),
+            WsSort::LoadOrder => shown.sort_by_key(|i| ws_order.iter().position(|id| *id == i.id).unwrap_or(usize::MAX)),
+        }
+        let reordering = props.ws_sort == WsSort::LoadOrder && q.is_empty() && props.ws_size == 0 && !props.ws_selecting;
+        if props.ws_sort == WsSort::LoadOrder && !props.ws_selecting {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let disabled_count = ws_disabled.len();
+                let hint = if disabled_count > 0 {
+                    t!("{n} disabled", n = disabled_count)
+                } else {
+                    t!("All addons enabled").to_string()
+                };
+                ui.label(w::body_s(t, hint, t.text_dim));
+                if w::button(ui, t, Some(icons::REFRESH), t!("Sync order from Steam"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                    let steam_order = local::manage::workshop_steam_order(g);
+                    if !steam_order.is_empty() {
+                        ws_order = steam_order.into_iter().filter(|id| installed_ids.contains(id)).collect();
+                        for &id in &installed_ids {
+                            if !ws_order.contains(&id) {
+                                ws_order.push(id);
+                            }
+                        }
+                    } else {
+                        ws_order = installed_ids.clone();
+                    }
+                    order_dirty = true;
+                }
+            });
         }
         // Batch bar.
         if props.ws_selecting {
@@ -779,9 +875,11 @@ impl Library {
         }
         ui.add_space(8.0);
         let mut removed: Vec<u64> = Vec::new();
-        for item in &shown {
+        let mut move_req: Option<(u64, i32)> = None;
+        for (row_idx, item) in shown.iter().enumerate() {
             let info = remote.iter().find(|r| r.id == item.id);
             let picked = props.ws_selected.contains(&item.id);
+            let enabled = !ws_disabled.contains(&item.id);
             let frame = w::panel(t).stroke(egui::Stroke::new(1.0, if picked { t.accent } else { t.border }));
             let resp = frame.show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -795,6 +893,16 @@ impl Library {
                                 props.ws_selected.remove(&item.id);
                             }
                         }
+                    } else {
+                        let mut on = enabled;
+                        if w::toggle(ui, t, &mut on).changed() {
+                            if on {
+                                ws_disabled.remove(&item.id);
+                            } else {
+                                ws_disabled.insert(item.id);
+                            }
+                            order_dirty = true;
+                        }
                     }
                     let (r, _) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::hover());
                     match info.and_then(|i| i.preview.as_deref()) {
@@ -803,12 +911,15 @@ impl Library {
                     }
                     // Room for the buttons first; "Unsubscribe" is an icon when it's tight.
                     let icon_w = t.height_of(&t.components.icon_button, 36.0) + ui.spacing().item_spacing.x;
-                    let wide = ui.available_width() > 420.0;
-                    let buttons_w = if props.ws_selecting { 0.0 } else { icon_w * 2.0 + if wide { button_w(ui, t, t!("Unsubscribe")) } else { icon_w } };
+                    let wide = ui.available_width() > 460.0;
+                    let move_w = if reordering { icon_w * 2.0 } else { 0.0 };
+                    let buttons_w = if props.ws_selecting { 0.0 } else { move_w + icon_w * 2.0 + if wide { button_w(ui, t, t!("Unsubscribe")) } else { icon_w } };
                     let text_w = (ui.available_width() - buttons_w - t.spacing.sm).max(40.0);
+                    let title_color = if enabled { t.text } else { t.text_faint };
                     ui.allocate_ui_with_layout(vec2(text_w, 64.0), Layout::top_down(Align::Min), |ui| {
                         ui.set_width(text_w);
-                        ui.add(egui::Label::new(w::body_m(t, title_of(item.id), t.text)).truncate());
+                        let label = if reordering { format!("#{}: {}", row_idx + 1, title_of(item.id)) } else { title_of(item.id) };
+                        ui.add(egui::Label::new(w::body_m(t, label, title_color)).truncate());
                         ui.add(egui::Label::new(w::body_s(t, format!("{}  ·  {}", ui::bytes(item.size), t!("updated {when}", when = super::news::date(item.updated))), t.text_faint)).truncate());
                     });
                     if !props.ws_selecting {
@@ -830,6 +941,18 @@ impl Library {
                             if w::icon_button(ui, t, icons::CUBE, t!("Workshop page"), false, 0).clicked() {
                                 ctx.navigate("workshop_item", Some(item.id.to_string()));
                             }
+                            if reordering {
+                                ui.add_enabled_ui(row_idx + 1 < shown.len(), |ui| {
+                                    if w::icon_button(ui, t, icons::CARET_DOWN, t!("Move down"), false, 0).clicked() {
+                                        move_req = Some((item.id, 1));
+                                    }
+                                });
+                                ui.add_enabled_ui(row_idx > 0, |ui| {
+                                    if w::icon_button(ui, t, icons::CARET_UP, t!("Move up"), false, 0).clicked() {
+                                        move_req = Some((item.id, -1));
+                                    }
+                                });
+                            }
                         });
                     }
                 });
@@ -842,6 +965,25 @@ impl Library {
             }
             ui.add_space(6.0);
         }
+        if let Some((id, delta)) = move_req {
+            if let Some(pos) = ws_order.iter().position(|x| *x == id) {
+                let next = (pos as i32 + delta).clamp(0, ws_order.len().saturating_sub(1) as i32) as usize;
+                if next != pos {
+                    ws_order.swap(pos, next);
+                    order_dirty = true;
+                }
+            }
+        }
+        if !removed.is_empty() {
+            ws_order.retain(|id| !removed.contains(id));
+            ws_disabled.retain(|id| !removed.contains(id));
+            order_dirty = true;
+        }
+        if order_dirty {
+            let gs = self.games.entry(app).or_default();
+            gs.workshop_order = ws_order;
+            gs.workshop_disabled = ws_disabled;
+        }
         if shown.is_empty() {
             ui.label(w::body_m(t, t!("No items match your search."), t.text_faint));
         }
@@ -850,16 +992,16 @@ impl Library {
             let n = props.ws_selected.len();
             let mut go = false;
             let mut cancel = false;
-            egui::Modal::new(egui::Id::unique(("ws-confirm", app))).show(ui.ctx(), |ui| {
+            crate::client_look::modal(t, egui::Id::unique(("ws-confirm", app))).show(ui.ctx(), |ui| {
                 ui.set_width(380.0);
-                ui.label(w::heading_s(t, t!("Unsubscribe from {n} items?", n = n), t.text));
+                crate::client_look::title(ui, t, w::heading_s(t, t!("Unsubscribe from {n} items?", n = n), t.text));
                 ui.add(egui::Label::new(w::body_m(t, t!("They'll be removed from this game and their files deleted. You can subscribe again later from the Workshop."), t.text_dim)).wrap());
                 ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    if w::button(ui, t, Some(icons::TRASH), t!("Unsubscribe"), w::Kind::Danger, w::Size::Md).clicked() {
+                crate::client_look::button_row(ui, t, |ui| {
+                    if crate::client_look::action(ui, t, Some(icons::TRASH), t!("Unsubscribe"), w::Kind::Danger, w::Size::Md).clicked() {
                         go = true;
                     }
-                    if w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked() {
+                    if crate::client_look::action(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked() {
                         cancel = true;
                     }
                 });

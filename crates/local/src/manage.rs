@@ -417,7 +417,7 @@ mod tests {
             last_played: None,
             playtime_minutes: None,
             state: model::InstallState::Installed,
-            last_update_bytes: None,
+            last_update_bytes: None, update_at: None, update_bytes: None,
         };
         assert_eq!(workshop_size(&g), 3);
         uninstall(&g).unwrap();
@@ -444,7 +444,7 @@ mod tests {
             last_played: None,
             playtime_minutes: None,
             state: model::InstallState::Installed,
-            last_update_bytes: None,
+            last_update_bytes: None, update_at: None, update_bytes: None,
         };
         assert!(uninstall(&g).is_err());
     }
@@ -472,7 +472,7 @@ mod tests {
                 last_played: None,
                 playtime_minutes: None,
                 state: model::InstallState::Installed,
-                last_update_bytes: None,
+                last_update_bytes: None, update_at: None, update_bytes: None,
             };
             assert!(uninstall(&g).is_err(), "accepted {bad_dir:?}");
             assert!(save.exists(), "deleted steamapps/compatdata via {bad_dir:?}!");
@@ -504,7 +504,7 @@ mod tests {
                 last_played: None,
                 playtime_minutes: None,
                 state: model::InstallState::Installed,
-                last_update_bytes: None,
+                last_update_bytes: None, update_at: None, update_bytes: None,
             };
             uninstall(&g).unwrap();
             assert!(victim.exists(), "uninstall followed symlink and deleted target!");
@@ -577,6 +577,32 @@ fn parse_workshop_items(game: &InstalledGame, ws: &Path, text: Option<String>) -
         .unwrap_or_default();
     items.sort_by_key(|i| std::cmp::Reverse(i.updated));
     items
+}
+
+/// Workshop item IDs in the exact order they appear in Steam's
+/// `appworkshop_<app>.acf` (`WorkshopItemsInstalled`), without re-sorting by
+/// update time (#228).
+pub fn workshop_steam_order(game: &InstalledGame) -> Vec<u64> {
+    let acf = game.library.join("steamapps").join("workshop").join(format!("appworkshop_{}.acf", game.app_id));
+    let Ok(text) = fs::read_to_string(acf) else { return Vec::new() };
+    parse_workshop_steam_order(&text)
+}
+
+fn parse_workshop_steam_order(text: &str) -> Vec<u64> {
+    let Ok(doc) = vdf::parse(text) else { return Vec::new() };
+    let mut ids = Vec::new();
+    for section in ["WorkshopItemDetails", "WorkshopItemsInstalled"] {
+        if let Some(obj) = doc.path(&["AppWorkshop", section]) {
+            for (k, _) in obj.iter() {
+                if let Ok(id) = k.parse::<u64>() {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
+    }
+    ids
 }
 
 /// Delete a workshop item's downloaded files (Steam re-downloads it unless

@@ -4,9 +4,10 @@
 //! from these and theme values only, so a theme restyles everything.
 
 use crate::Theme;
-use crate::theme::{Component, Interact, Look, ResolvedFill, Fit, TextStyle, Weight, bold, medium, semibold};
+use std::collections::HashMap;
+use crate::theme::{Area, Component, Interact, Look, ResolvedFill, Fit, TextStyle, Weight, bold, medium, semibold};
 use egui::{
-    Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Rect, Response, RichText, Sense,
+    Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Id, Margin, Rect, Response, RichText, Sense,
     Stroke, StrokeKind, Ui, Vec2, load::TexturePoll, pos2, vec2,
 };
 
@@ -249,7 +250,7 @@ pub fn component_frame(t: &Theme, c: &Component) -> Frame {
 }
 
 /// Paint the theme's background for an area of the app (`"store"`,
-/// `"library"`, `"community"`, `"profile"`, anything else for plain pages).
+/// `"library"`, `"community"`, `"profile"`, `"downloads"`, anything else for plain pages).
 pub fn paint_background(ui: &Ui, t: &Theme, rect: Rect, area: &str) {
     let b = &t.backgrounds;
     let fill = match area {
@@ -257,6 +258,7 @@ pub fn paint_background(ui: &Ui, t: &Theme, rect: Rect, area: &str) {
         "library" => &b.library,
         "community" => &b.community,
         "profile" => &b.profile,
+        "downloads" => b.downloads.as_ref().unwrap_or(&b.page),
         _ => &b.page,
     };
     paint_fill(ui, t, rect, CornerRadius::ZERO, &t.fill(fill));
@@ -397,6 +399,9 @@ pub const GONE: &str = "gone: ";
 /// the picture is still drawn, so a hiccup never leaves it blank.
 fn load(ui: &Ui, url: &str, size: Vec2, cover: bool) -> (ImageState, Option<egui::load::SizedTexture>) {
     let (state, texture) = load_sized(ui, url, size, cover);
+    if state == ImageState::Loading {
+        note_pending(ui);
+    }
     if !url.is_empty() {
         note_state(url, state);
     }
@@ -411,10 +416,7 @@ fn load_sized(ui: &Ui, url: &str, size: Vec2, cover: bool) -> (ImageState, Optio
     let img = egui::Image::new(uri.clone());
     match img.load_for_size(ui.ctx(), size) {
         Ok(TexturePoll::Ready { texture }) => (ImageState::Ready, Some(texture)),
-        Ok(TexturePoll::Pending { .. }) => {
-            note_pending(ui);
-            (ImageState::Loading, None)
-        }
+        Ok(TexturePoll::Pending { .. }) => (ImageState::Loading, None),
         Err(e) => {
             // Only a failed download is worth another try; anything else
             // (no such picture, not a picture, no loader for it) is final.
@@ -436,8 +438,27 @@ fn load_sized(ui: &Ui, url: &str, size: Vec2, cover: bool) -> (ImageState, Optio
                 }
             }
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
-            note_pending(ui);
             (ImageState::Loading, None)
+        }
+    }
+}
+
+/// Whether something out of view is less than a view away, above or below.
+pub fn nearly_visible(ui: &Ui, rect: Rect) -> bool {
+    let view = ui.clip_rect();
+    view.expand2(vec2(0.0, view.height())).intersects(rect)
+}
+
+/// For something [`nearly_visible`]: load its picture (the first of `urls`
+/// that exists, covering `rect`), so it's there when it scrolls in. Pictures
+/// in view come first.
+pub fn preload(ui: &Ui, rect: Rect, urls: &[&str]) {
+    if !nearly_visible(ui, rect) || pictures_pending(ui.ctx()) {
+        return;
+    }
+    for url in urls {
+        if load_sized(ui, url, rect.size(), true).0 != ImageState::Missing {
+            return;
         }
     }
 }
@@ -476,6 +497,70 @@ pub fn paint_cover_first(ui: &Ui, rect: Rect, urls: &[&str], radius: CornerRadiu
     for url in urls {
         match load(ui, url, rect.size(), true) {
             (_, Some(_)) => return paint_cover(ui, rect, url, radius),
+            (ImageState::Missing, _) => continue,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// `url` repeated over `rect` from the middle of its top edge (CSS `repeat
+/// center top`): the shapes for the part in `seen`, none until it loads.
+pub fn tiled(ui: &Ui, rect: Rect, seen: Rect, url: &str) -> Vec<egui::Shape> {
+    let Some(tex) = load(ui, url, Vec2::splat(2048.0), false).1 else { return Vec::new() };
+    let tile = tex.size;
+    let part = rect.intersect(seen);
+    if tile.min_elem() < 8.0 || !part.is_positive() {
+        return Vec::new();
+    }
+    let origin = pos2(rect.center().x - tile.x / 2.0, rect.top());
+    let first = |start: f32, origin: f32, size: f32| origin + ((start - origin) / size).floor() * size;
+    let mut out = Vec::new();
+    let mut y = first(part.top(), origin.y, tile.y);
+    while y < part.bottom() {
+        let mut x = first(part.left(), origin.x, tile.x);
+        while x < part.right() {
+            let whole = Rect::from_min_size(pos2(x, y), tile);
+            let r = whole.intersect(rect);
+            // Cut at the edges, not squeezed.
+            let uv = Rect::from_min_max(((r.min - whole.min) / tile).to_pos2(), ((r.max - whole.min) / tile).to_pos2());
+            out.push(egui::Shape::image(tex.id, r, uv, Color32::WHITE));
+            x += tile.x;
+        }
+        y += tile.y;
+    }
+    out
+}
+
+/// Draw a game card's primary image (`cover_url`) or fallback (`header_url`).
+/// If the loaded image has a very different aspect ratio from `rect` (e.g. a
+/// landscape store header inside a portrait 2:3 cover card), draw it contained
+/// over `t.raised` instead of zooming in and cropping both sides (#241).
+pub fn paint_tile_art(ui: &Ui, t: &Theme, rect: Rect, primary: &str, fallback: &str, radius: CornerRadius) -> bool {
+    for (i, url) in [primary, fallback].iter().enumerate() {
+        if url.is_empty() {
+            continue;
+        }
+        match load(ui, url, rect.size(), true) {
+            (_, Some(tex)) => {
+                let (ta, ra) = (tex.size.x / tex.size.y.max(1.0), rect.width() / rect.height().max(1.0));
+                if i > 0 && (ta / ra > 1.65 || ra / ta > 1.65) {
+                    ui.painter().rect_filled(rect, radius, t.raised);
+                    let fit = if ta > ra {
+                        let h = rect.width() / ta;
+                        Rect::from_center_size(rect.center(), vec2(rect.width(), h))
+                    } else {
+                        let w = rect.height() * ta;
+                        Rect::from_center_size(rect.center(), vec2(w, rect.height()))
+                    };
+                    egui::Image::new(sized_url(url, fit.size() * ui.ctx().pixels_per_point(), false))
+                        .fit_to_exact_size(fit.size())
+                        .corner_radius(CornerRadius::ZERO)
+                        .paint_at(ui, fit);
+                    return true;
+                }
+                return paint_cover(ui, rect, url, radius);
+            }
             (ImageState::Missing, _) => continue,
             _ => return false,
         }
@@ -543,6 +628,11 @@ static LAST_PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 
 fn note_pending(ui: &Ui) {
     LAST_PENDING.store(ui.ctx().cumulative_pass_nr(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a picture in view was still on its way in this frame or the last.
+pub fn pictures_pending(ctx: &egui::Context) -> bool {
+    ctx.cumulative_pass_nr().saturating_sub(LAST_PENDING.load(std::sync::atomic::Ordering::Relaxed)) <= 1
 }
 
 /// Loading placeholder. It pulses while pictures are still on their way;
@@ -848,6 +938,123 @@ pub fn wishlist_button_sized(ui: &mut Ui, t: &Theme, wishlisted: bool, label: Op
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Whether menus and dialogs look like the official client's: they belong
+/// to the header's area.
+pub fn client_menus(t: &Theme) -> bool {
+    t.is_client(Area::Header)
+}
+
+/// A menu row as the client draws them: only the name, a check mark before
+/// a chosen one, a caret after one that opens a submenu.
+fn client_row(ui: &mut Ui, t: &Theme, label: &str, checked: bool, submenu: bool, selected: bool) -> Response {
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let c = &t.components.menu_item;
+    let g = ui.painter().layout_no_wrap(label.to_string(), FontId::new(t.px(13.0), t.font_of(c).family), Color32::PLACEHOLDER);
+    let mut width = g.size().x + t.px(if submenu { 48.0 } else { 32.0 });
+    // In the sizing pass the menu is as wide as its longest row; after it,
+    // every row fills that width.
+    if !ui.is_sizing_pass() {
+        width = width.max(ui.available_width());
+    }
+    let (rect, resp) = ui.allocate_at_least(vec2(width, t.px(28.0)), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let look = t.look(c, interact(ui, &resp, selected));
+        paint_box(ui, t, rect, c, &look, 0.0);
+        let y = rect.center().y;
+        ui.painter().galley(pos2(rect.left() + t.px(16.0), y - g.size().y / 2.0), g, look.text);
+        if checked {
+            icon_centered(ui.painter(), pos2(rect.left() + t.px(8.0), y), crate::icons::CHECK, t.px(11.0), look.text);
+        }
+        if submenu {
+            icon_centered(ui.painter(), pos2(rect.right() - t.px(10.0), y), crate::icons::CARET_RIGHT, t.px(10.0), look.text);
+        }
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A popup of things that aren't menu rows (checks, sliders, tags): the
+/// client's menus have no side padding of their own.
+pub fn menu_panel<R>(ui: &mut Ui, t: &Theme, add: impl FnOnce(&mut Ui) -> R) -> R {
+    if !client_menus(t) {
+        return add(ui);
+    }
+    egui::Frame::new().inner_margin(Margin::symmetric(t.px(16.0) as i8, t.px(8.0) as i8)).show(ui, add).inner
+}
+
+/// The line between groups of a menu.
+pub fn menu_line(ui: &mut Ui, t: &Theme) {
+    if !client_menus(t) {
+        ui.separator();
+        return;
+    }
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let width = if ui.is_sizing_pass() { 0.0 } else { ui.available_width() };
+    let (r, _) = ui.allocate_at_least(vec2(width, t.px(9.0)), Sense::hover());
+    ui.painter().hline(r.x_range(), r.center().y, Stroke::new(1.0, t.text_dim.gamma_multiply(0.4)));
+}
+
+/// A note among a menu's rows, indented like them in the client.
+pub fn menu_note(ui: &mut Ui, t: &Theme, label: impl Into<egui::WidgetText>) {
+    if !client_menus(t) {
+        ui.label(label);
+        return;
+    }
+    egui::Frame::new().inner_margin(Margin::symmetric(t.px(16.0) as i8, t.px(5.0) as i8)).show(ui, |ui| ui.label(label));
+}
+
+/// A menu row with an icon that's one of egui's buttons in the app's look.
+pub fn menu_button_row(ui: &mut Ui, t: &Theme, icon: &str, label: &str) -> Response {
+    if client_menus(t) {
+        client_row(ui, t, label, false, false, false)
+    } else {
+        ui.button(with_icon(icon, label))
+    }
+}
+
+/// One choice in a [`combo`]'s list: true when clicked.
+pub fn option(ui: &mut Ui, t: &Theme, selected: bool, label: &str) -> bool {
+    if !client_menus(t) {
+        return ui.selectable_label(selected, label).clicked();
+    }
+    let clicked = client_row(ui, t, label, selected, false, false).clicked();
+    if clicked {
+        ui.close();
+    }
+    clicked
+}
+
+/// A submenu under a row: egui's `menu_button` in the app's look.
+pub fn sub_menu(ui: &mut Ui, t: &Theme, icon: &str, label: &str, add: impl FnOnce(&mut Ui)) {
+    if client_menus(t) {
+        let r = client_row(ui, t, label, false, true, false);
+        egui::containers::menu::SubMenu::new().show(ui, &r, add);
+    } else {
+        ui.menu_button(with_icon(icon, label), add);
+    }
+}
+
+fn with_icon(icon: &str, label: &str) -> String {
+    if icon.is_empty() { label.to_string() } else { format!("{icon}  {label}") }
+}
+
+/// egui's `ComboBox`, or the client's dropdown where menus look like its.
+/// `add` draws the choices with [`option`].
+pub fn combo(ui: &mut Ui, t: &Theme, id: impl egui::AsIdSalt, shown: &str, width: Option<f32>, add: impl FnOnce(&mut Ui)) {
+    if !client_menus(t) {
+        let c = egui::ComboBox::from_id_salt(id).selected_text(shown);
+        let c = match width {
+            Some(w) => c.width(w),
+            None => c,
+        };
+        c.show_ui(ui, add);
+        return;
+    }
+    let r = ui.push_id(id, |ui| dropdown(ui, t, shown, width.unwrap_or_else(|| t.px(160.0)))).inner;
+    egui::Popup::menu(&r).width(r.rect.width()).show(|ui| {
+        egui::ScrollArea::vertical().max_height(t.px(360.0)).show(ui, add);
+    });
+}
+
 /// A row in a dropdown menu (`menu_item`; Figma `18:248`): icon and label
 /// across the menu's width.
 pub fn menu_item(ui: &mut Ui, t: &Theme, icon: &str, label: &str) -> Response {
@@ -856,6 +1063,9 @@ pub fn menu_item(ui: &mut Ui, t: &Theme, icon: &str, label: &str) -> Response {
 
 /// [`menu_item`] in its own color, e.g. red for "Uninstall…".
 pub fn menu_item_tinted(ui: &mut Ui, t: &Theme, icon: &str, label: &str, tint: Option<Color32>) -> Response {
+    if client_menus(t) {
+        return client_row(ui, t, label, icon == crate::icons::CHECK, false, false);
+    }
     let c = &t.components.menu_item;
     let fid = t.font_of(c);
     let pad = t.padding_of(c).x;
@@ -884,15 +1094,19 @@ pub fn menu_item_tinted(ui: &mut Ui, t: &Theme, icon: &str, label: &str, tint: O
 /// the app-wide search's results). A long label ends in "…".
 pub fn menu_row(ui: &mut Ui, t: &Theme, icon: &str, label: &str, selected: bool) -> Response {
     let c = &t.components.menu_item;
-    let fid = t.font_of(c);
-    let pad = t.padding_of(c).x;
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), t.height_of(c, 38.0)), Sense::click());
+    let client = client_menus(t);
+    let fid = if client { FontId::new(t.px(13.0), t.font_of(c).family) } else { t.font_of(c) };
+    let pad = if client { t.px(16.0) } else { t.padding_of(c).x };
+    let height = if client { t.px(28.0) } else { t.height_of(c, 38.0) };
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
     if ui.is_rect_visible(rect) {
         let look = t.look(c, interact(ui, &resp, selected));
         paint_box(ui, t, rect, c, &look, if selected { 1.0 } else { 0.0 });
         let y = rect.center().y;
-        ui.painter().text(pos2(rect.left() + pad, y), Align2::CENTER_CENTER, icon, font(fid.size + 0.5), look.icon);
-        let x = rect.left() + pad + 20.0;
+        if !client {
+            ui.painter().text(pos2(rect.left() + pad, y), Align2::CENTER_CENTER, icon, font(fid.size + 0.5), look.icon);
+        }
+        let x = rect.left() + pad + if client { 0.0 } else { 20.0 };
         let mut job = egui::text::LayoutJob::simple_singleline(label.to_string(), fid, look.text);
         job.wrap.max_width = (rect.right() - pad - x).max(10.0);
         job.wrap.max_rows = 1;
@@ -907,6 +1121,9 @@ pub fn menu_row(ui: &mut Ui, t: &Theme, icon: &str, label: &str, selected: bool)
 /// A menu row that opens a submenu (open it with egui's `SubMenu`): the
 /// same look as [`menu_item`], with an arrow on the right.
 pub fn submenu_item(ui: &mut Ui, t: &Theme, icon: &str, label: &str) -> Response {
+    if client_menus(t) {
+        return client_row(ui, t, label, false, true, false);
+    }
     let r = menu_item(ui, t, icon, label);
     ui.painter().text(pos2(r.rect.right() - 12.0, r.rect.center().y), egui::Align2::CENTER_CENTER, crate::icons::CARET_RIGHT, font(12.0), t.text_faint);
     r
@@ -975,6 +1192,12 @@ pub fn toggle_chip(ui: &mut Ui, t: &Theme, label: &str, on: &mut bool) -> Respon
         r.mark_changed();
     }
     r
+}
+
+/// The width a [`pill`] needs for this label, so a caller can reserve room
+/// for it in a fixed-width row.
+pub fn pill_width(ui: &Ui, text_: &str) -> f32 {
+    ui.painter().layout_no_wrap(text_.to_string(), font_semibold(11.0), Color32::PLACEHOLDER).size().x + 14.0
 }
 
 /// Small non-interactive label pill.
@@ -1230,11 +1453,13 @@ pub fn sort_by<T: PartialEq + Copy>(ui: &mut Ui, t: &Theme, value: &mut T, optio
 /// `min_width` wide. Open a menu from it with `egui::Popup::menu(&response)`.
 pub fn dropdown(ui: &mut Ui, t: &Theme, label: &str, min_width: f32) -> Response {
     let c = &t.components.sort;
-    let fid = t.font_of(c);
-    let pad = t.padding_of(c).x;
+    let client = client_menus(t);
+    let fid = if client { FontId::new(t.px(13.0), t.font_of(c).family) } else { t.font_of(c) };
+    let pad = if client { t.px(10.0) } else { t.padding_of(c).x };
     let g = ui.painter().layout_no_wrap(label.to_string(), fid, Color32::PLACEHOLDER);
     let w = (pad + g.size().x + 12.0 + 12.0 + 16.0).max(min_width);
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, t.height_of(c, 39.0)), Sense::click());
+    let height = if client { t.px(32.0) } else { t.height_of(c, 39.0) };
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click());
     if ui.is_rect_visible(rect) {
         let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
         let look = t.look(c, interact(ui, &resp, open));
@@ -1319,8 +1544,22 @@ pub fn avatar(ui: &mut Ui, t: &Theme, url: &str, size: f32, status: Option<Color
         return resp;
     }
     let radius = CornerRadius::same((size / 2.0) as u8);
-    if !paint_cover(ui, rect, url, radius) {
-        ui.painter().circle_filled(rect.center(), size / 2.0, t.surface_hover);
+    match avatar_texture(ui.ctx(), url, size) {
+        Some(handle) => {
+            let tex = handle.size_vec2();
+            let (ta, ra) = (tex.x / tex.y, rect.width() / rect.height());
+            let uv = if ta > ra {
+                let w = ra / ta;
+                Rect::from_min_max(pos2((1.0 - w) / 2.0, 0.0), pos2((1.0 + w) / 2.0, 1.0))
+            } else {
+                let h = ta / ra;
+                Rect::from_min_max(pos2(0.0, (1.0 - h) / 2.0), pos2(1.0, (1.0 + h) / 2.0))
+            };
+            egui::Image::from_texture(egui::load::SizedTexture::from_handle(&handle)).uv(uv).corner_radius(radius).paint_at(ui, rect);
+        }
+        None => {
+            ui.painter().circle_filled(rect.center(), size / 2.0, t.surface_hover);
+        }
     }
     if let Some(c) = status {
         let r = (size * 0.14).max(4.0);
@@ -1329,6 +1568,29 @@ pub fn avatar(ui: &mut Ui, t: &Theme, url: &str, size: f32, status: Option<Color
         ui.painter().circle_filled(center, r, c);
     }
     resp
+}
+
+/// Avatars kept for the whole run, in the context that drew them. Their
+/// texture ids must never be recycled for another picture: egui hands out the
+/// id of a dropped texture again, and a game's banner once ended up drawn
+/// inside an avatar. Each context (window, overlay) keeps its own, because a
+/// texture id only means something in the one that made it.
+fn avatar_texture(ctx: &egui::Context, url: &str, size: f32) -> Option<egui::TextureHandle> {
+    let id = Id::unique("sir-avatars");
+    if let Some(handle) = ctx.data_mut(|d| d.get_temp::<HashMap<String, egui::TextureHandle>>(id)).and_then(|m| m.get(url).cloned()) {
+        return Some(handle);
+    }
+    let px = (size * ctx.pixels_per_point()).max(16.0).round() as u32;
+    let hint = egui::load::SizeHint::Size { width: px, height: px, maintain_aspect_ratio: false };
+    let image = match ctx.try_load_image(url, hint) {
+        Ok(egui::load::ImagePoll::Ready { image }) => image,
+        _ => return None,
+    };
+    let handle = ctx.load_texture(url, image, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<HashMap<String, egui::TextureHandle>>(id).insert(url.to_string(), handle.clone());
+    });
+    Some(handle)
 }
 
 // ---------- games ----------
@@ -1362,6 +1624,7 @@ pub fn game_tile(ui: &mut Ui, t: &Theme, url: &str, fallback_url: &str, title: &
 pub fn game_tile_info(ui: &mut Ui, t: &Theme, url: &str, fallback_url: &str, title: &str, installed: bool, size: Vec2, info: &TileInfo) -> (Response, bool) {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     if !ui.is_rect_visible(rect) {
+        preload(ui, rect, &[url, fallback_url]);
         return (resp, false);
     }
     let c = &t.components.game_card;
@@ -1369,7 +1632,7 @@ pub fn game_tile_info(ui: &mut Ui, t: &Theme, url: &str, fallback_url: &str, tit
     let on = resp.contains_pointer() && ui.is_enabled();
     let hover = ui.ctx().animate_bool_with_time(resp.id.with("hover"), on, 0.2);
     let r = t.radius_of(c);
-    if !paint_cover_first(ui, rect, &[url, fallback_url], r) {
+    if !paint_tile_art(ui, t, rect, url, fallback_url, r) {
         placeholder(ui, t, rect, title, r);
     }
     let p = ui.painter_at(rect);
@@ -1883,13 +2146,18 @@ impl EditMenu for Response {
         self.context_menu(|ui| {
             ui.set_min_width(160.0);
             let mut cmd = None;
-            if ui.button(i18n::tr("Cut")).clicked() {
+            let theme = Theme::current(ui.ctx()).filter(|t| client_menus(t));
+            let row = |ui: &mut Ui, label: &str| match &theme {
+                Some(t) => client_row(ui, t, label, false, false, false).clicked(),
+                None => ui.button(label).clicked(),
+            };
+            if row(ui, i18n::tr("Cut")) {
                 cmd = Some(egui::ViewportCommand::RequestCut);
             }
-            if ui.button(i18n::tr("Copy")).clicked() {
+            if row(ui, i18n::tr("Copy")) {
                 cmd = Some(egui::ViewportCommand::RequestCopy);
             }
-            if ui.button(i18n::tr("Paste")).clicked() {
+            if row(ui, i18n::tr("Paste")) {
                 cmd = Some(egui::ViewportCommand::RequestPaste);
             }
             if let Some(c) = cmd {
@@ -2228,10 +2496,11 @@ pub fn text_input(ui: &mut Ui, t: &Theme, value: &mut String, hint: &str, width:
 /// the options in a menu. True when the choice changed.
 pub fn select<T: PartialEq + Clone>(ui: &mut Ui, t: &Theme, value: &mut T, options: &[(T, String)], width: f32) -> bool {
     let c = &t.components.input;
-    let fid = t.font_of(c);
+    let client = client_menus(t);
+    let fid = if client { FontId::new(t.px(13.0), t.font_of(c).family) } else { t.font_of(c) };
     let pad = t.padding_of(c);
     let shown = options.iter().find(|(v, _)| v == value).map(|(_, l)| l.clone()).unwrap_or_default();
-    let (rect, resp) = ui.allocate_exact_size(vec2(width.max(80.0), t.height_of(c, 34.0)), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(width.max(80.0), if client { t.px(32.0) } else { t.height_of(c, 34.0) }), Sense::click());
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
     if ui.is_rect_visible(rect) {
         let s = interact(ui, &resp, open);

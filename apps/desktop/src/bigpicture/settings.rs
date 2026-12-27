@@ -4,7 +4,7 @@
 //! Things that need typing, a file dialog or a browser stay there.
 
 use super::focus::{Dir, Place};
-use super::{BigPicture, Frame, paint};
+use super::{BigPicture, Frame, paint, screensaver};
 use crate::builtin::downloads::{DownloadSettings, Downloads};
 use crate::builtin::settings::{AppFlags, FpsCorner};
 use client::Command;
@@ -33,6 +33,7 @@ impl SettingsState {
 }
 
 const SIZES: [f32; 4] = [0.85, 1.0, 1.15, 1.3];
+const SCROLL_SPEEDS: [f32; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
 const SPEEDS_KBPS: [u32; 7] = [1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000];
 const CONNECTIONS: [u32; 6] = [4, 8, 16, 24, 32, 48];
 const STATUSES: [PersonaState; 5] = [PersonaState::Online, PersonaState::Away, PersonaState::Busy, PersonaState::Invisible, PersonaState::Offline];
@@ -138,7 +139,7 @@ fn library_name(v: u8) -> &'static str {
 }
 
 fn rows(bp: &mut BigPicture, f: &mut Frame) -> Vec<Row> {
-    let flags = *f.app.shared_flags().lock().unwrap();
+    let flags = f.app.shared_flags().lock().unwrap().clone();
     match bp.settings.section {
         1 => {
             let (s, regions) = with_downloads(f, |d, cx| (d.tv_settings(), d.tv_regions(cx))).unwrap_or_default();
@@ -162,6 +163,10 @@ fn rows(bp: &mut BigPicture, f: &mut Frame) -> Vec<Row> {
                 out.push(choice(t!("To"), "", hour(s.schedule_to), dl(|d| d.schedule_to = (d.schedule_to + 1) % 24)));
             }
             out.push(choice(t!("Parallel connections"), "", s.connections.to_string(), dl(|d| d.connections = next_in(&CONNECTIONS, d.connections))));
+            out.push(toggle(t!("Update games in place"), t!("Writes only the parts that changed into the installed files, so even a very big game needs little free space. Off: builds every changed file anew next to the old one first."), s.in_place_patching, dl(|d| d.in_place_patching = !d.in_place_patching)));
+            if s.in_place_patching {
+                out.push(toggle(t!("Keep the old version until an update is complete"), t!("Saves the replaced parts meanwhile, so cancelling an update brings the old version back. Off: takes less space, but an update you cancel halfway has to finish before you can play."), s.update_journal, dl(|d| d.update_journal = !d.update_journal)));
+            }
             out.push(toggle(t!("Show speeds in bits per second"), "", s.show_bits, dl(|d| d.show_bits = !d.show_bits)));
             out
         }
@@ -229,6 +234,8 @@ fn rows(bp: &mut BigPicture, f: &mut Frame) -> Vec<Row> {
         3 => vec![
             toggle(t!("New chat messages"), t!("Show a pop-up when a friend messages you."), flags.toast_messages, flag(|x| &mut x.toast_messages)),
             toggle(t!("Steam notifications"), t!("Show a pop-up for gifts, items, friend requests, sales and more."), flags.toast_notifications, flag(|x| &mut x.toast_notifications)),
+            toggle(t!("Friend comes online"), t!("Show a pop-up when a friend comes online (works while minimized)."), flags.toast_friend_online, flag(|x| &mut x.toast_friend_online)),
+            toggle(t!("Friend starts playing a game"), t!("Show a pop-up with their avatar and game title when a friend launches a game."), flags.toast_friend_game, flag(|x| &mut x.toast_friend_game)),
         ],
         4 => {
             let p = &f.app.prefs;
@@ -248,8 +255,11 @@ fn rows(bp: &mut BigPicture, f: &mut Frame) -> Vec<Row> {
                 FpsCorner::BottomLeft => t!("Bottom left"),
                 FpsCorner::BottomRight => t!("Bottom right"),
             };
+            let overlay_tip = t!("Open it in a game with {key} or the Guide button. A change applies to the next game you start.", key = crate::builtin::settings::hotkey_label(&f.app.prefs.overlay_hotkey));
+            let shot_key = crate::builtin::settings::hotkey_label(&f.app.prefs.screenshot_hotkey);
             vec![
-                toggle(t!("Show the overlay in games"), t!("Open it in a game with Shift+Tab or the Guide button. A change applies to the next game you start."), f.app.prefs.overlay_enabled, act(|_, f, _| f.app.prefs.overlay_enabled = !f.app.prefs.overlay_enabled)),
+                toggle(t!("Show the overlay in games"), &overlay_tip, f.app.prefs.overlay_enabled, act(|_, f, _| f.app.prefs.overlay_enabled = !f.app.prefs.overlay_enabled)),
+                Row::Info { label: t!("Screenshot key").to_string(), value: shot_key },
                 choice(t!("FPS counter"), t!("Shows how many frames per second the game draws, in a corner of the screen."), corner.to_string(), act(|_, f, _| {
                     let flags = f.app.shared_flags();
                     let mut l = flags.lock().unwrap();
@@ -310,12 +320,18 @@ fn rows(bp: &mut BigPicture, f: &mut Frame) -> Vec<Row> {
             let lang = i18n::language();
             let langs = i18n::Lang::ALL;
             let other = langs[(langs.iter().position(|l| *l == lang).unwrap_or(0) + 1) % langs.len()];
-            vec![
+            let mut out = vec![
                 choice(t!("Interface size"), "", format!("{}%", (f.app.prefs.bigpicture_scale * 100.0).round() as u32), act(|_, f, _| {
                     let at = SIZES.iter().position(|x| (*x - f.app.prefs.bigpicture_scale).abs() < 0.01).unwrap_or(0);
                     f.app.prefs.bigpicture_scale = SIZES[(at + 1) % SIZES.len()];
                 })),
-                toggle(t!("Start SteamInRust in Big Picture"), "", f.app.prefs.bigpicture_start, act(|_, f, _| f.app.prefs.bigpicture_start = !f.app.prefs.bigpicture_start)),
+                toggle(t!("Start SteamInRust in Big Picture"), "", flags.start_big_picture, flag(|f| &mut f.start_big_picture)),
+                choice(t!("Scroll speed"), "", format!("{:.2}x", flags.scroll_speed), act(|_, f, _| {
+                    let flags = f.app.shared_flags();
+                    let mut l = flags.lock().unwrap();
+                    let at = SCROLL_SPEEDS.iter().position(|x| (*x - l.scroll_speed).abs() < 0.02).unwrap_or(2);
+                    l.scroll_speed = SCROLL_SPEEDS[(at + 1) % SCROLL_SPEEDS.len()];
+                })),
                 choice(t!("Language"), "", lang.native_name().to_string(), act(move |_, f, _| f.actions.push(Action::SetLanguage(other.code().into())))),
                 Row::Button {
                     icon: icons::GEAR,
@@ -327,9 +343,67 @@ fn rows(bp: &mut BigPicture, f: &mut Frame) -> Vec<Row> {
                         f.actions.push(Action::Navigate { page: "settings".into(), arg: None });
                     }),
                 },
-            ]
+            ];
+            let saver = saver_rows(f);
+            out.splice(3..3, saver);
+            out
         }
     }
+}
+
+/// The screensaver's settings: which one, and what only matters once it's on.
+fn saver_rows(f: &Frame) -> Vec<Row> {
+    let p = &f.app.prefs;
+    let name = match p.bigpicture_saver {
+        screensaver::OFF => t!("Off"),
+        screensaver::SLIDESHOW => t!("Games and screenshots"),
+        _ => t!("Bouncing logo"),
+    };
+    let mut out = vec![choice(t!("Screensaver"), t!("Shown when Big Picture hasn't been used for a while. Any button ends it."), name.to_string(), act(|_, f, _| {
+        f.app.prefs.bigpicture_saver = next_in(&[screensaver::OFF, screensaver::LOGO, screensaver::SLIDESHOW], f.app.prefs.bigpicture_saver);
+    }))];
+    if p.bigpicture_saver == screensaver::OFF {
+        return out;
+    }
+    out.push(choice(t!("Start after"), "", t!("{n} min", n = p.bigpicture_saver_minutes).to_string(), act(|_, f, _| {
+        f.app.prefs.bigpicture_saver_minutes = next_in(&screensaver::MINUTES, f.app.prefs.bigpicture_saver_minutes);
+    })));
+    // Only Windows tells how long since the last input.
+    if cfg!(windows) {
+        out.push(toggle(t!("Over games too"), t!("When the game in front gets no keyboard, mouse or controller input."), p.bigpicture_saver_games, act(|_, f, _| f.app.prefs.bigpicture_saver_games ^= true)));
+        if p.bigpicture_saver_games {
+            out.push(toggle(t!("Mute the game"), t!("While the screensaver shows over it."), p.bigpicture_saver_mute, act(|_, f, _| f.app.prefs.bigpicture_saver_mute ^= true)));
+        }
+    }
+    if p.bigpicture_saver != screensaver::SLIDESHOW {
+        let (note, name) = if p.bigpicture_saver_own {
+            (t!("With several, another one comes at every edge."), t!("Your pictures ({n})", n = p.bigpicture_saver_pictures.len()))
+        } else {
+            (t!("The white ones change color at every edge."), i18n::tr_dyn(p.bigpicture_saver_logo.name()))
+        };
+        out.push(choice(t!("Logo"), &note, name.to_string(), act(|_, f, _| {
+            // Your pictures, if you picked any, come after the last logo.
+            let p = &mut f.app.prefs;
+            let last = p.bigpicture_saver_logo == screensaver::LOGOS[screensaver::LOGOS.len() - 1];
+            if !p.bigpicture_saver_own && last && !p.bigpicture_saver_pictures.is_empty() {
+                p.bigpicture_saver_own = true;
+                return;
+            }
+            p.bigpicture_saver_own = false;
+            p.bigpicture_saver_logo = next_in(&screensaver::LOGOS, p.bigpicture_saver_logo);
+        })));
+        out.push(Row::Button { icon: icons::IMAGE, label: t!("Use your own pictures as the logo…").to_string(), danger: false, checked: false, act: act(|bp, f, _| {
+            if let Some(mut files) = rfd::FileDialog::new().add_filter(t!("Pictures"), &["png", "jpg", "jpeg", "webp"]).pick_files().filter(|files| !files.is_empty()) {
+                files.truncate(screensaver::PICTURES);
+                (f.app.prefs.bigpicture_saver_pictures, f.app.prefs.bigpicture_saver_own) = (files, true);
+            }
+            // The time spent choosing wasn't time away.
+            bp.saver = Default::default();
+        }) });
+    }
+    let kind = p.bigpicture_saver;
+    out.push(Row::Button { icon: icons::PLAY, label: t!("Show the screensaver now").to_string(), danger: false, checked: false, act: act(move |bp, _, _| bp.saver.show_now(kind)) });
+    out
 }
 
 fn nav_id(i: usize) -> Id {
@@ -352,7 +426,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let cur = bp.focus.current;
     let was = bp.settings.last_focus;
     let is_nav = |id: Option<Id>| (0..list.len()).any(|i| id == Some(nav_id(i)));
-    let is_tab = |id: Option<Id>| super::TABS.iter().any(|tab| id == Some(super::tab_id(*tab)));
+    let is_tab = |id: Option<Id>| id.is_some_and(super::in_top_bar);
     let from_row = was.is_some() && !is_nav(was) && !is_tab(was);
     let dir = bp.focus.last_dir;
     if bp.focus.moved && is_nav(cur) && from_row {

@@ -5,10 +5,10 @@ members = ["apps/desktop", "apps/installer", "crates/*", "xtask"]
 default-members = ["apps/desktop", "crates/steamclient"]
 
 [workspace.package]
-version = "0.18.0" # x-release-please-version
+version = "0.28.0" # x-release-please-version
 edition = "2024"
 rust-version = "1.85"
-license = "MIT"
+license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
 # Internal crates
@@ -27,6 +27,7 @@ i18n = { path = "crates/i18n" }
 depot = { path = "crates/depot" }
 video = { path = "crates/video" }
 voice = { path = "crates/voice" }
+sonypad = { path = "crates/sonypad" }
 
 # Protocol
 prost = "0.14"

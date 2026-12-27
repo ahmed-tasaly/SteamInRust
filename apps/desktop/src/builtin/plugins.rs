@@ -432,6 +432,18 @@ impl Plugins {
                         ctx.send(Command::LoadAchievementProgress { app_ids });
                     }
                 }
+                Request::SetAchievement { app_id, name, unlocked } => {
+                    ctx.send(Command::SetAchievement { app_id, name, unlocked });
+                }
+                Request::ResetStats { app_id, achievements_too } => {
+                    ctx.send(Command::ResetStats { app_id, achievements_too });
+                }
+                Request::IdleStart { app_ids, pause_on_launch } => {
+                    ctx.send(Command::IdleStart { app_ids, duration: None, pause_on_launch });
+                }
+                Request::IdleStop => {
+                    ctx.send(Command::IdleStop);
+                }
             }
         }
         self.persist(p);
@@ -684,6 +696,7 @@ fn snapshot(ctx: &Ctx, wants: Wants, store: Option<&Mutex<StoreCache>>) -> Snaps
         currency,
         achievement_progress: Arc::new(achievement_progress),
         achievements: Arc::new(achievements),
+        idling: ctx.state.idle.games.iter().map(|(id, _)| *id).collect(),
         store: Arc::new(store),
         searches: Arc::new(searches),
         app_names: Arc::new(app_names),
@@ -1240,10 +1253,10 @@ impl Plugins {
         let (name, perms, hosts) = (p.manifest.name.clone(), p.manifest.permissions.clone(), p.manifest.hosts.clone());
         let network = perms.contains(&Permission::Network);
         let mut decision = None;
-        egui::Modal::new(egui::Id::unique(("plugin-consent", &id))).show(ui.ctx(), |ui| {
+        crate::client_look::modal(t, egui::Id::unique(("plugin-consent", &id))).show(ui.ctx(), |ui| {
             ui.set_width(440.0);
             ui.label(w::text(icons::SHIELD, 30.0, t.accent));
-            ui.label(w::text_bold(t!("Enable {name}?", name = name), 20.0, t.text));
+            crate::client_look::title(ui, t, w::text_bold(t!("Enable {name}?", name = name), 20.0, t.text));
             ui.add_space(4.0);
             ui.label(w::text(t!("This plugin will be able to:"), 14.0, t.text_dim));
             ui.add_space(6.0);
@@ -1265,11 +1278,11 @@ impl Plugins {
             let limits = if network { t!("It can't read your files or run programs.") } else { t!("It can't read your files, access the network, or run programs.") };
             ui.label(w::text(limits, 12.5, t.text_faint));
             ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                if w::button(ui, t, None, t!("Enable"), w::Kind::Primary, w::Size::Md).clicked() {
+            crate::client_look::button_row(ui, t, |ui| {
+                if crate::client_look::action(ui, t, None, t!("Enable"), w::Kind::Primary, w::Size::Md).clicked() {
                     decision = Some(true);
                 }
-                if w::button(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md).clicked() {
+                if crate::client_look::action(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md).clicked() {
                     decision = Some(false);
                 }
             });
@@ -1469,9 +1482,9 @@ fn render(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, widgets: &[Widget], r: &mut Ren
                         ui.label(w::text(label, 14.0, t.text));
                     }
                     let shown = options.iter().find(|(v, _)| v == value).map(|o| o.1.clone()).unwrap_or_default();
-                    egui::ComboBox::from_id_salt((r.plugin, "select", id)).selected_text(shown).show_ui(ui, |ui| {
+                    w::combo(ui, t, (r.plugin, "select", id), &shown, None, |ui| {
                         for (v, l) in options {
-                            if ui.selectable_label(v == value, l).clicked() && v != value {
+                            if w::option(ui, t, v == value, l) && v != value {
                                 r.events.push(PageEvent::Select(id.clone(), v.clone()));
                             }
                         }

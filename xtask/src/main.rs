@@ -124,12 +124,19 @@ fn package_windows() -> Result {
     cargo(&root, &["build", "--release", "-p", "steam-rs", "-p", "steamclient"], &[], None)?;
     let release = root.join("target").join("release");
     copy(&release.join("steam-rs.exe"), &stage.join("steam-rs.exe"))?;
-    copy(&release.join("steamclient.dll"), &stage.join("steamclient.dll"))?;
+    // Same names as Valve's files: steamclient64.dll for 64-bit games and
+    // steamclient.dll for 32-bit ones. Some games load them by bare name
+    // instead of reading the registry path (#179).
+    copy(&release.join("steamclient.dll"), &stage.join("steamclient64.dll"))?;
 
-    // The same DLL for 32-bit games, when a 32-bit MinGW is around.
+    // The 32-bit DLL for 32-bit games, when a 32-bit MinGW is around.
     if gcc32().is_some() {
-        copy(&steamclient32(true)?, &stage.join("steamclient32.dll"))?;
+        let dll32 = steamclient32(true)?;
+        copy(&dll32, &stage.join("steamclient.dll"))?;
+        copy(&dll32, &stage.join("steamclient32.dll"))?;
     } else {
+        // Keep the old name usable for 64-bit games when no 32-bit build exists.
+        copy(&release.join("steamclient.dll"), &stage.join("steamclient.dll"))?;
         eprintln!("warning: no 32-bit MinGW found: 32-bit games will start without Steam features (no steamclient32.dll).");
     }
     copy(&root.join("LICENSE"), &stage.join("LICENSE"))?;
@@ -172,7 +179,7 @@ fn package_macos() -> Result {
     for dir in [&stage, &dist] {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    cargo(&root, &["build", "--release", "-p", "steam-rs"], &[], None)?;
+    let app_bin = steam_rs_mac(true)?;
     let steamclient = steamclient_mac(true)?;
 
     let app = stage.join("SteamInRust.app");
@@ -180,7 +187,7 @@ fn package_macos() -> Result {
     for dir in [&macos, &resources] {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    copy(&root.join("target").join("release").join("steam-rs"), &macos.join("steam-rs"))?;
+    copy(&app_bin, &macos.join("steam-rs"))?;
     // What games load for Steam features (see client/src/ipctool.rs).
     copy(&steamclient, &macos.join("steamclient.dylib"))?;
     // Steam Play: what Windows games load inside CrossOver/Wine (client/src/compat.rs).
@@ -190,10 +197,9 @@ fn package_macos() -> Result {
             fs::create_dir_all(&windows).map_err(|e| e.to_string())?;
             copy(&dll, &windows.join("steamclient64.dll"))?;
             // 32-bit Windows games load the 32-bit one (next to it, see compat::install_dll).
-            match steamclient_win32(true) {
-                Ok(dll32) => copy(&dll32, &windows.join("steamclient32.dll"))?,
-                Err(e) => eprintln!("warning: {e}: 32-bit Windows games through Steam Play will start without Steam features."),
-            }
+            // Fail the package build instead of silently shipping a broken macOS DMG (#229).
+            let dll32 = steamclient_win32(true)?;
+            copy(&dll32, &windows.join("steamclient32.dll"))?;
         }
         Err(e) => eprintln!("warning: {e}: Windows games through Steam Play will start without Steam features."),
     }
@@ -219,6 +225,34 @@ fn package_macos() -> Result {
     Ok(())
 }
 
+/// Universal macOS binary (Apple Silicon + Intel) in one file:
+/// target/<profile>/steam-rs.
+#[cfg(target_os = "macos")]
+fn steam_rs_mac(release: bool) -> Result<PathBuf> {
+    let root = root();
+    let profile = if release { "release" } else { "debug" };
+    let mut parts = Vec::new();
+    for target in ["aarch64-apple-darwin", "x86_64-apple-darwin"] {
+        run(Command::new("rustup").args(["target", "add", target]))?;
+        let mut args = vec!["build", "-p", "steam-rs", "--target", target];
+        if release {
+            args.push("--release");
+        }
+        // Bake /usr/lib/swift into LC_RPATH so macOS 14 Intel/ARM find
+        // @rpath/libswiftCore.dylib at startup (#234).
+        let rustflags = match std::env::var("RUSTFLAGS") {
+            Ok(prev) if !prev.trim().is_empty() => format!("{prev} -C link-arg=-Wl,-rpath,/usr/lib/swift"),
+            _ => "-C link-arg=-Wl,-rpath,/usr/lib/swift".into(),
+        };
+        cargo(&root, &args, &[("RUSTFLAGS", rustflags.as_ref())], None)?;
+        parts.push(root.join("target").join(target).join(profile).join("steam-rs"));
+    }
+    let out = root.join("target").join(profile).join("steam-rs");
+    fs::create_dir_all(out.parent().unwrap()).map_err(|e| e.to_string())?;
+    run(Command::new("lipo").arg("-create").args(&parts).arg("-output").arg(&out))?;
+    Ok(out)
+}
+
 /// The steamclient library for Apple Silicon and Intel games in one
 /// (universal) file: target/<profile>/steamclient.dylib.
 #[cfg(target_os = "macos")]
@@ -232,7 +266,13 @@ fn steamclient_mac(release: bool) -> Result<PathBuf> {
         if release {
             args.push("--release");
         }
-        cargo(&root, &args, &[], None)?;
+        // Bake /usr/lib/swift into LC_RPATH so macOS 14 Intel/ARM find
+        // @rpath/libswiftCore.dylib at startup (#234).
+        let rustflags = match std::env::var("RUSTFLAGS") {
+            Ok(prev) if !prev.trim().is_empty() => format!("{prev} -C link-arg=-Wl,-rpath,/usr/lib/swift"),
+            _ => "-C link-arg=-Wl,-rpath,/usr/lib/swift".into(),
+        };
+        cargo(&root, &args, &[("RUSTFLAGS", rustflags.as_ref())], None)?;
         parts.push(root.join("target").join(target).join(profile).join("libsteamclient.dylib"));
     }
     let out = root.join("target").join(profile).join("steamclient.dylib");
@@ -270,9 +310,18 @@ fn steamclient_win(release: bool) -> Result<PathBuf> {
     Ok(root.join("target").join("x86_64-pc-windows-gnu").join(if release { "release" } else { "debug" }).join("steamclient.dll"))
 }
 
-/// The same for 32-bit Windows games: target/i686-pc-windows-gnu/<profile>/steamclient.dll.
+/// The same for 32-bit Windows games: `SIR_STEAMCLIENT_WIN32` when provided
+/// by release CI (prebuilt on Windows, avoiding Homebrew i686 MinGW unwind
+/// mismatches), otherwise cross-built into target/i686-pc-windows-gnu/<profile>/steamclient.dll.
 #[cfg(target_os = "macos")]
 fn steamclient_win32(release: bool) -> Result<PathBuf> {
+    if let Some(prebuilt) = std::env::var_os("SIR_STEAMCLIENT_WIN32") {
+        let p = PathBuf::from(prebuilt);
+        if p.is_file() {
+            return Ok(p);
+        }
+        return Err(format!("SIR_STEAMCLIENT_WIN32 points to missing file: {}", p.display()));
+    }
     let root = root();
     let gcc = mingw_gcc("i686-w64-mingw32-gcc").ok_or("no 32-bit MinGW found (brew install mingw-w64, or set SIR_MINGW64)")?;
     run(Command::new("rustup").args(["target", "add", "i686-pc-windows-gnu"]))?;

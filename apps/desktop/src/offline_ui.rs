@@ -169,13 +169,13 @@ pub fn account_items(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
             }
         }
         Link::Offline => {
-            ui.label(w::text(format!("{}  {}", icons::PLUGS, t!("You're in offline mode")), 12.5, t.away));
+            w::menu_note(ui, t, w::text(format!("{}  {}", icons::PLUGS, t!("You're in offline mode")), 12.5, t.away));
             if item(ui, icons::GLOBE, t!("Go online").to_string(), t.accent) {
                 app.client.send(Command::GoOnline);
             }
         }
         Link::Reconnecting { .. } => {
-            ui.label(w::text(format!("{}  {}", icons::REFRESH, t!("Reconnecting…")), 12.5, t.text_dim));
+            w::menu_note(ui, t, w::text(format!("{}  {}", icons::REFRESH, t!("Reconnecting…")), 12.5, t.text_dim));
             if item(ui, icons::REFRESH, t!("Try again now").to_string(), t.text) {
                 app.client.send(Command::GoOnline);
             }
@@ -184,7 +184,7 @@ pub fn account_items(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
             }
         }
     }
-    ui.separator();
+    w::menu_line(ui, t);
 }
 
 /// A page that needs Steam, while offline: "You're offline" instead.

@@ -800,7 +800,7 @@ fn window(app: &mut SteamApp, ctx: &egui::Context) {
         Status::Checking | Status::UpToDate | Status::Failed(_) => {
             // The answer to "Check for updates…".
             let mut close = false;
-            egui::Modal::new(egui::Id::unique("update-check")).show(ctx, |ui| {
+            crate::client_look::modal(&t, egui::Id::unique("update-check")).show(ctx, |ui| {
                 ui.set_width(360.0);
                 ui.horizontal(|ui| {
                     w::app_icon(ui, 28.0);
@@ -816,7 +816,7 @@ fn window(app: &mut SteamApp, ctx: &egui::Context) {
                 ui.add(egui::Label::new(w::text(text, 13.5, t.text_dim)).wrap());
                 ui.add_space(12.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if w::button(ui, &t, None, t!("OK"), w::Kind::Primary, w::Size::Sm).clicked() {
+                    if crate::client_look::action(ui, &t, None, t!("OK"), w::Kind::Primary, w::Size::Sm).clicked() {
                         close = true;
                     }
                 });
@@ -832,7 +832,7 @@ fn window(app: &mut SteamApp, ctx: &egui::Context) {
         }
     };
     let mut close = false;
-    egui::Modal::new(egui::Id::unique("update-window")).show(ctx, |ui| {
+    crate::client_look::modal(&t, egui::Id::unique("update-window")).show(ctx, |ui| {
         ui.set_width(460.0);
         ui.horizontal(|ui| {
             w::app_icon(ui, 34.0);
@@ -876,39 +876,39 @@ fn window(app: &mut SteamApp, ctx: &egui::Context) {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 match (&ready, &status) {
                     (Some((setup, sha)), _) => {
-                        if w::button(ui, &t, Some(icons::REFRESH), t!("Restart and update"), w::Kind::Primary, w::Size::Md).clicked() {
+                        if crate::client_look::action(ui, &t, Some(icons::REFRESH), t!("Restart and update"), w::Kind::Primary, w::Size::Md).clicked() {
                             restart_to_update(app, ctx, setup, sha);
                             close = true;
                         }
-                        if w::button(ui, &t, None, t!("On next start"), w::Kind::Ghost, w::Size::Md).on_hover_text(t!("It installs the next time you open SteamInRust")).clicked() {
+                        if crate::client_look::action(ui, &t, None, t!("On next start"), w::Kind::Ghost, w::Size::Md).on_hover_text(t!("It installs the next time you open SteamInRust")).clicked() {
                             close = true;
                         }
                     }
                     (None, Status::DownloadFailed(r, _)) => {
-                        if w::button(ui, &t, Some(icons::REFRESH), t!("Retry"), w::Kind::Primary, w::Size::Md).clicked() {
+                        if crate::client_look::action(ui, &t, Some(icons::REFRESH), t!("Retry"), w::Kind::Primary, w::Size::Md).clicked() {
                             if let Ok(mut g) = STATE.lock() {
                                 g.status = Status::Available(r.clone());
                             }
                             download(ctx.clone(), r.clone());
                         }
-                        if w::button(ui, &t, None, t!("Later"), w::Kind::Ghost, w::Size::Md).clicked() {
+                        if crate::client_look::action(ui, &t, None, t!("Later"), w::Kind::Ghost, w::Size::Md).clicked() {
                             close = true;
                         }
                     }
                     (None, Status::Available(r)) => {
                         if is_installed() {
-                            if w::button(ui, &t, Some(icons::DOWNLOAD), t!("Download and install"), w::Kind::Primary, w::Size::Md).clicked() {
+                            if crate::client_look::action(ui, &t, Some(icons::DOWNLOAD), t!("Download and install"), w::Kind::Primary, w::Size::Md).clicked() {
                                 download(ctx.clone(), r.clone());
                             }
-                        } else if w::button(ui, &t, Some(icons::DOWNLOAD), t!("Get the installer"), w::Kind::Primary, w::Size::Md).on_hover_text(t!("This copy wasn't installed with the setup, so it can't replace itself")).clicked() {
+                        } else if crate::client_look::action(ui, &t, Some(icons::DOWNLOAD), t!("Get the installer"), w::Kind::Primary, w::Size::Md).on_hover_text(t!("This copy wasn't installed with the setup, so it can't replace itself")).clicked() {
                             crate::links::open_http(&r.page);
                         }
-                        if w::button(ui, &t, None, t!("Later"), w::Kind::Ghost, w::Size::Md).clicked() {
+                        if crate::client_look::action(ui, &t, None, t!("Later"), w::Kind::Ghost, w::Size::Md).clicked() {
                             close = true;
                         }
                     }
                     _ => {
-                        if w::button(ui, &t, None, t!("Hide"), w::Kind::Ghost, w::Size::Md).clicked() {
+                        if crate::client_look::action(ui, &t, None, t!("Hide"), w::Kind::Ghost, w::Size::Md).clicked() {
                             close = true;
                         }
                     }
@@ -1006,10 +1006,10 @@ pub fn settings_ui(ui: &mut Ui, t: &Theme) {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let busy = matches!(status, Status::Checking | Status::Downloading(..));
-            if ui.add_enabled_ui(!busy, |ui| w::button(ui, t, Some(icons::REFRESH), t!("Check for updates"), w::Kind::Secondary, w::Size::Sm)).inner.clicked() {
+            if ui.add_enabled_ui(!busy, |ui| crate::client_look::action(ui, t, Some(icons::REFRESH), t!("Check for updates"), w::Kind::Secondary, w::Size::Sm)).inner.clicked() {
                 check(ui.ctx().clone(), true);
             }
-            if matches!(status, Status::Available(_) | Status::Ready(..) | Status::DownloadFailed(..)) && w::button(ui, t, None, t!("Show"), w::Kind::Ghost, w::Size::Sm).clicked() {
+            if matches!(status, Status::Available(_) | Status::Ready(..) | Status::DownloadFailed(..)) && crate::client_look::action(ui, t, None, t!("Show"), w::Kind::Ghost, w::Size::Sm).clicked() {
                 state.lock().unwrap().open = true;
             }
         });

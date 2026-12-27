@@ -100,7 +100,7 @@ impl Store {
             };
             let r = w::chip(ui, t, &format!("{}  {label}  {}", icons::SORT, icons::CARET_DOWN), false).on_hover_text(t!("Sort"));
             egui::Popup::from_toggle_button_response(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(200.0).show(|ui| {
-                ui.label(w::text_semibold(t!("Most helpful"), 12.0, t.text_faint));
+                w::menu_note(ui, t, w::text_semibold(t!("Most helpful"), 12.0, t.text_faint));
                 for (win, l) in &windows {
                     if w::menu_item(ui, t, if *sort == Order::Helpful && f.window == *win { icons::CHECK } else { "" }, l).clicked() {
                         *sort = Order::Helpful;
@@ -108,7 +108,7 @@ impl Store {
                         ui.close();
                     }
                 }
-                ui.separator();
+                w::menu_line(ui, t);
                 if w::menu_item(ui, t, if *sort == Order::Funny { icons::CHECK } else { "" }, t!("Funniest")).clicked() {
                     *sort = Order::Funny;
                     ui.close();

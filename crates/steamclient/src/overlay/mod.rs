@@ -26,6 +26,10 @@ mod input;
 mod hook;
 #[cfg(windows)]
 mod pad;
+#[cfg(windows)]
+mod hid;
+#[cfg(windows)]
+mod sony;
 
 use wire::{Mesh, TexSet};
 
@@ -68,10 +72,23 @@ impl Fps {
 /// F12 asked for a screenshot; the next frame drawn through our hook takes it.
 pub static SHOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// When the last F12 was taken, so the poller and the window procedure don't
+/// both fire for one press.
+static SHOT_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
 /// The screenshot key (F12, like Steam's): the game takes it when it hooked
-/// screenshots, else we copy the next frame.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn screenshot_key() {
+/// screenshots, else we copy the next frame. Called from both the keyboard
+/// poller (games that never pass their keys to a window procedure) and the
+/// window procedure; the first of the two wins.
+pub fn screenshot_key() {
+    let now = now_millis();
+    if now.saturating_sub(SHOT_AT.swap(now, std::sync::atomic::Ordering::Relaxed)) < 250 {
+        return;
+    }
     if !crate::screenshots::game_takes_them() {
         SHOT.store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -86,18 +103,104 @@ pub fn tell_app(m: wire::FromGame) {
     let _ = m;
 }
 
+/// Log a fatal exception before Windows unwinds or ends the process, so a
+/// game that vanishes can be told apart from one that was closed: the log
+/// ends with the fault code and address instead of just stopping.
+///
+/// Only what a process won't survive on its own is logged (an access
+/// violation, a stack overflow, `RaiseFailFastException`); the exceptions
+/// languages throw for control flow (C++ EH, .NET, `OutputDebugString`) and
+/// the debugger ones are passed through untouched.
+#[cfg(windows)]
+fn watch_crashes() {
+    use std::sync::Once;
+    use windows::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD;
+    // `AddVectoredExceptionHandler` sits behind a `windows` feature we don't
+    // build, and `EXCEPTION_POINTERS` is just two pointers; both are declared
+    // here so nothing else has to change.
+    #[repr(C)]
+    struct Pointers {
+        record: *mut EXCEPTION_RECORD,
+        _context: *mut std::ffi::c_void,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AddVectoredExceptionHandler(first: u32, handler: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>) -> *mut std::ffi::c_void;
+        fn GetModuleHandleExW(flags: u32, name: *const u16, module: *mut *mut std::ffi::c_void) -> i32;
+        fn GetModuleFileNameW(module: *mut std::ffi::c_void, buf: *mut u16, size: u32) -> u32;
+    }
+    fn module_label(addr: usize) -> String {
+        if addr == 0 {
+            return String::new();
+        }
+        let mut h = std::ptr::null_mut();
+        // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS (4) | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT (2)
+        if unsafe { GetModuleHandleExW(6, addr as *const u16, &mut h) } == 0 || h.is_null() {
+            return String::new();
+        }
+        let mut buf = [0u16; 260];
+        let len = unsafe { GetModuleFileNameW(h, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if len == 0 {
+            return String::new();
+        }
+        let path = String::from_utf16_lossy(&buf[..len]);
+        let name = path.rsplit(['\\', '/']).next().unwrap_or(&path);
+        format!(" [{name}+{:#x}]", addr.saturating_sub(h as usize))
+    }
+    unsafe extern "system" fn handler(info: *mut std::ffi::c_void) -> i32 {
+        if !info.is_null() {
+            let record = unsafe { (*(info as *mut Pointers)).record };
+            if !record.is_null() {
+                let r = unsafe { &*record };
+                let code = r.ExceptionCode.0 as u32;
+                let flow = matches!(code, 0xE06D7363 | 0xE0434352 | 0x40010006 | 0x4001000A | 0x406D1388 | 0x0000_06BA | 0x80000003 | 0x80000004 | 0x80000026);
+                if !flow && code & 0x8000_0000 != 0 {
+                    let addr = r.ExceptionAddress as usize;
+                    let mod_info = module_label(addr);
+                    if r.NumberParameters >= 2 {
+                        let kind = match r.ExceptionInformation[0] {
+                            0 => "read",
+                            1 => "write",
+                            8 => "exec",
+                            _ => "access",
+                        };
+                        crate::log!(
+                            "overlay: exception {code:#010x} at {addr:#018x}{mod_info} ({kind} {:#018x})",
+                            r.ExceptionInformation[1]
+                        );
+                    } else {
+                        crate::log!("overlay: exception {code:#010x} at {addr:#018x}{mod_info} (params {})", r.NumberParameters);
+                    }
+                }
+            }
+        }
+        0 // EXCEPTION_CONTINUE_SEARCH
+    }
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| unsafe {
+        AddVectoredExceptionHandler(1, Some(handler));
+    });
+}
+
 /// Start the overlay for a game SteamInRust started (once per process).
 pub fn start() {
     #[cfg(windows)]
     {
         use std::sync::Once;
+        watch_crashes();
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
             if std::env::var_os("STEAMINRUST_NO_INGAME_OVERLAY").is_some() {
                 crate::log!("overlay: turned off by STEAMINRUST_NO_INGAME_OVERLAY");
                 return;
             }
-            let Some((pipe, token)) = crate::ipc::target() else { return };
+            let Some((pipe, token)) = crate::ipc::target() else {
+                crate::log!("overlay: no SteamInRust pipe in this process, not starting");
+                return;
+            };
+            // The shortcut and F12 are read from the keyboard state, so they
+            // work in games that never pass their keys to a window procedure.
+            let _ = std::thread::Builder::new().name("sir-keys".into()).spawn(input::watch_keys);
             let _ = std::thread::Builder::new().name("sir-overlay".into()).spawn(move || {
                 if d3d11::install() {
                     shared::run(wire::pipe_name(&pipe), token);
@@ -304,7 +407,7 @@ mod shared {
         with(|s| s.connected = true);
         crate::log!("overlay: connected to the app");
         super::pad::hook_loaded();
-        let mut guide = super::pad::Guide::new();
+        let mut pads = super::pad::Pads::new();
         let (mut last_pad, mut last_hook) = (std::time::Instant::now(), std::time::Instant::now());
         loop {
             if super::gave_up() {
@@ -313,13 +416,19 @@ mod shared {
             while available(f)? >= 4 {
                 let msg = wire::read_message(&mut &*f)?;
                 match ToGame::decode(&msg)? {
-                    ToGame::Frame { pixels_per_point, cursor, set, free, meshes } => with(|s| {
-                        super::d3d11::stats::APP_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        s.tex_ops.extend(set.into_iter().map(TexOp::Set));
-                        s.tex_ops.extend(free.into_iter().map(TexOp::Free));
-                        s.cursor = cursor;
-                        s.frame = Some(Arc::new(Frame { pixels_per_point, meshes }));
-                    }),
+                    ToGame::Frame { pixels_per_point, cursor, set, free, meshes } => {
+                        let changed = with(|s| {
+                            super::d3d11::stats::APP_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            s.tex_ops.extend(set.into_iter().map(TexOp::Set));
+                            s.tex_ops.extend(free.into_iter().map(TexOp::Free));
+                            s.frame = Some(Arc::new(Frame { pixels_per_point, meshes }));
+                            std::mem::replace(&mut s.cursor, cursor) != cursor && s.open
+                        });
+                        if changed {
+                            super::input::refresh_cursor();
+                        }
+                    }
+                    ToGame::Point { x, y } => super::input::pad_point(x, y),
                     ToGame::SetOpen(open) => set_open(open, false, false),
                 }
             }
@@ -330,15 +439,16 @@ mod shared {
             if !input.is_empty() {
                 wire::write_message(&mut &*f, &FromGame::Input { modifiers, events: input }.encode())?;
             }
-            // The Guide button opens and closes the overlay (B closes it).
-            if last_pad.elapsed() >= Duration::from_millis(50) {
+            // The Guide button opens and closes the overlay (B closes it);
+            // while it's open, controllers move its pointer.
+            let open = with(|s| s.open);
+            if last_pad.elapsed() >= Duration::from_millis(if open { 8 } else { 50 }) {
                 last_pad = std::time::Instant::now();
                 if last_hook.elapsed() >= Duration::from_secs(2) {
                     last_hook = last_pad;
                     super::pad::hook_loaded();
                 }
-                let open = with(|s| s.open);
-                match guide.poll(open) {
+                match pads.poll(open) {
                     Some(true) => set_open(!open, true, true),
                     Some(false) => set_open(false, true, true),
                     None => {}

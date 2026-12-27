@@ -9,6 +9,9 @@ use extensions::{Action, Ctx, Extension, Manifest, PageSpec};
 use model::ProfilePrivacy;
 use ui::{Theme, icons, widgets as w};
 
+#[path = "settings_client.rs"]
+mod like_client;
+
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Section {
     #[default]
@@ -30,13 +33,14 @@ enum Section {
     Folders,
     Cloud,
     Overlay,
+    Controller,
     Accessibility,
     Plugins,
     About,
 }
 
 /// The sections, in the design's order; `None` draws a divider.
-const SECTIONS: [Option<(Section, &str)>; 22] = [
+const SECTIONS: [Option<(Section, &str)>; 23] = [
     Some((Section::Account, "Account")),
     Some((Section::Friends, "Friends & Chat")),
     Some((Section::Family, "Family")),
@@ -55,6 +59,7 @@ const SECTIONS: [Option<(Section, &str)>; 22] = [
     Some((Section::Folders, "Storage")),
     Some((Section::Cloud, "Cloud")),
     Some((Section::Overlay, "In game")),
+    Some((Section::Controller, "Controller")),
     Some((Section::Accessibility, "Accessibility")),
     None,
     Some((Section::Plugins, "Plugins")),
@@ -73,9 +78,11 @@ pub enum FpsCorner {
 }
 
 /// App-level options the Settings page edits (owned by the app, shared here).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct AppFlags {
     pub close_to_tray: bool,
+    /// Close the official Steam client we started for a game once it's over.
+    pub close_steam: bool,
     pub ask_account: bool,
     /// Master switch: keep games updated automatically (like Steam's).
     pub auto_updates: bool,
@@ -84,11 +91,24 @@ pub struct AppFlags {
     /// Pop-ups for new chat messages / Steam notifications.
     pub toast_messages: bool,
     pub toast_notifications: bool,
+    /// Optional Steam-style friend activity pop-ups (lower-right corner, even when minimized).
+    pub toast_friend_online: bool,
+    pub toast_friend_game: bool,
     /// Which version of the logo the tray icon shows.
     pub tray_icon: ui::brand::Logo,
     /// macOS: a Dock icon (off: the menu bar only).
     pub show_in_dock: bool,
+    /// Open Big Picture fullscreen when SteamInRust starts.
+    pub start_big_picture: bool,
+    /// How fast pages scroll with the mouse wheel or trackpad (1.0 = normal).
+    pub scroll_speed: f32,
     pub fps_corner: FpsCorner,
+    /// The shortcut that opens the in-game overlay (`"shift+Tab"`).
+    pub overlay_hotkey: String,
+    /// The key that takes a screenshot in a game (`"F12"`).
+    pub screenshot_hotkey: String,
+    /// The look before the current theme was picked (only read here).
+    pub previous_skin: Option<ui::ThemeChoice>,
 }
 
 pub type SharedFlags = std::sync::Arc<std::sync::Mutex<AppFlags>>;
@@ -110,6 +130,8 @@ pub struct Settings {
     user_themes: Option<Vec<Theme>>,
     /// Show the account name instead of dots.
     reveal_account: bool,
+    /// Firmware check/update state for Valve controllers (#249).
+    controller_fw: crate::controller_fw::SharedState,
 }
 
 impl Settings {
@@ -124,6 +146,7 @@ impl Settings {
             privacy_pending: None,
             user_themes: None,
             reveal_account: false,
+            controller_fw: crate::controller_fw::new_state(),
         }
     }
 }
@@ -147,6 +170,7 @@ impl Extension for Settings {
             Some("about") => self.section = Section::About,
             Some("ingame") => self.section = Section::Overlay,
             Some("wallet") => self.section = Section::Wallet,
+            Some("store") => self.section = Section::Store,
             Some("notifications") => self.section = Section::Notifications,
             Some("voice") => self.section = Section::Friends,
             Some(a @ ("history" | "licenses" | "account-details")) => {
@@ -185,6 +209,10 @@ impl Extension for Settings {
             t!("Settings"),
             |_| {},
             |ui| {
+                if t.is_client(ui::theme::Area::Settings) {
+                    pick = client_nav(ui, &t, &mut search, current);
+                    return;
+                }
                 let width = ui.available_width();
                 w::search(ui, &t, &mut search, t!("Search settings…"), width);
                 ui.add_space(t.spacing.sm + 2.0);
@@ -207,34 +235,40 @@ impl Extension for Settings {
                     }
                 }
             },
-            |ui| match self.section {
-                Section::Account | Section::Wallet if self.acct.view != Default::default() => self.acct.show(ui, &t, ctx),
-                Section::Account => self.account(ui, &t, ctx),
-                Section::Wallet => wallet(ui, &t, ctx, &mut self.acct),
-                Section::Friends => friends_chat(ui, &t, ctx),
-                Section::Family => group(ui, &t, t!("Family"), |ui| self.acct.family(ui, &t, ctx)),
-                Section::Security => security(ui, &t, ctx, &mut self.acct),
-                Section::Privacy => self.privacy(ui, &t, ctx),
-                Section::Notifications => notifications(ui, &t, &self.flags),
-                Section::Library => library(ui, &t, ctx),
-                Section::Downloads => downloads(ui, &t, ctx, &self.flags),
-                Section::Compatibility => compatibility(ui, &t),
-                Section::Cloud => cloud(ui, &t, &self.flags),
-                Section::Accessibility => accessibility(ui, &t, ctx),
-                Section::Appearance => self.appearance(ui, &t, ctx),
-                Section::Language => language(ui, &t, ctx),
-                Section::Plugins => group(ui, &t, t!("Plugins"), |ui| {
-                    ui.label(w::body_m(&t, t!("Scripts you install yourself. Each one runs in a sandbox and only gets the permissions you approve."), t.text_dim));
-                    ui.add_space(t.spacing.md);
-                    ctx.settings_for("plugins", ui);
-                }),
-                Section::Interface => interface(ui, &t, ctx, &self.flags, &mut self.handler),
-                Section::Store => group(ui, &t, t!("Store Preferences"), |ui| {
-                    ctx.settings_for("store", ui);
-                }),
-                Section::Overlay => overlay(ui, &t, ctx, &self.flags),
-                Section::Folders => folders(ui, &t, ctx),
-                Section::About => about(ui, &t),
+            |ui| {
+                if let Some((_, en, _)) = like_client::SECTIONS.iter().flatten().find(|(s, ..)| *s == current) {
+                    page_title(ui, &t, &i18n::tr_dyn(en));
+                }
+                match self.section {
+                    Section::Account | Section::Wallet if self.acct.view != Default::default() => self.acct.show(ui, &t, ctx),
+                    Section::Account => self.account(ui, &t, ctx),
+                    Section::Wallet => wallet(ui, &t, ctx, &mut self.acct),
+                    Section::Friends => friends_chat(ui, &t, ctx),
+                    Section::Family => group(ui, &t, t!("Family"), |ui| self.acct.family(ui, &t, ctx)),
+                    Section::Security => security(ui, &t, ctx, &mut self.acct),
+                    Section::Privacy => self.privacy(ui, &t, ctx),
+                    Section::Notifications => notifications(ui, &t, &self.flags),
+                    Section::Library => library(ui, &t, ctx),
+                    Section::Downloads => downloads(ui, &t, ctx, &self.flags),
+                    Section::Compatibility => compatibility(ui, &t),
+                    Section::Cloud => cloud(ui, &t, &self.flags),
+                    Section::Accessibility => accessibility(ui, &t, ctx, &self.flags),
+                    Section::Appearance => self.appearance(ui, &t, ctx),
+                    Section::Language => language(ui, &t, ctx),
+                    Section::Plugins => group(ui, &t, t!("Plugins"), |ui| {
+                        ui.label(w::body_m(&t, t!("Scripts you install yourself. Each one runs in a sandbox and only gets the permissions you approve."), t.text_dim));
+                        ui.add_space(t.spacing.md);
+                        ctx.settings_for("plugins", ui);
+                    }),
+                    Section::Interface => interface(ui, &t, ctx, &self.flags, &mut self.handler),
+                    Section::Store => group(ui, &t, t!("Store Preferences"), |ui| {
+                        ctx.settings_for("store", ui);
+                    }),
+                    Section::Overlay => overlay(ui, &t, ctx, &self.flags),
+                    Section::Controller => controller_section(ui, &t, &self.controller_fw),
+                    Section::Folders => folders(ui, &t, ctx),
+                    Section::About => about(ui, &t),
+                }
             },
         );
         self.search = search;
@@ -250,9 +284,42 @@ impl Extension for Settings {
 
 // ---------- the layout (shared with Profile Settings) ----------
 
+/// The sections as the official client lists them; the one that was picked.
+fn client_nav(ui: &mut Ui, t: &Theme, search: &mut String, current: Section) -> Option<Section> {
+    let mut pick = None;
+    like_client::search(ui, t, search);
+    let q = search.trim().to_lowercase();
+    for entry in like_client::SECTIONS {
+        match entry {
+            None if q.is_empty() => nav_divider(ui, t),
+            None => {}
+            // Steam Play is for the Mac only.
+            Some((Section::Compatibility, ..)) if !client::compat::SUPPORTED => {}
+            Some((s, en, icon)) => {
+                let label = i18n::tr_dyn(en);
+                if (q.is_empty() || label.to_lowercase().contains(&q) || en.to_lowercase().contains(&q)) && like_client::nav_item(ui, t, Some(icon), &label, current == s).clicked() {
+                    pick = Some(s);
+                }
+            }
+        }
+    }
+    pick
+}
+
+/// The open section's name above its settings, where the arrangement has
+/// one (the official client's; the app's own names the groups only).
+pub(crate) fn page_title(ui: &mut Ui, t: &Theme, title: &str) {
+    if t.is_client(ui::theme::Area::Settings) {
+        like_client::page_title(ui, t, title);
+    }
+}
+
 /// The settings layout: the title (with `right` at its far end), the
 /// section column (`nav`) on the left, and the groups (`body`) beside it.
 pub(crate) fn layout(ui: &mut Ui, t: &Theme, title: &str, right: impl FnOnce(&mut Ui), nav: impl FnOnce(&mut Ui), body: impl FnOnce(&mut Ui)) {
+    if t.is_client(ui::theme::Area::Settings) {
+        return like_client::layout(ui, t, title, right, nav, body);
+    }
     w::paint_background(ui, t, ui.max_rect(), "page");
     egui::ScrollArea::vertical().id_salt(("settings-layout", title)).auto_shrink([false, false]).show(ui, |ui| {
         ui.add_space(t.spacing.xl + t.spacing.xl + t.spacing.sm);
@@ -288,17 +355,26 @@ pub(crate) fn layout(ui: &mut Ui, t: &Theme, title: &str, right: impl FnOnce(&mu
 
 /// A section in the left column.
 pub(crate) fn nav_item(ui: &mut Ui, t: &Theme, label: &str, selected: bool) -> egui::Response {
+    if t.is_client(ui::theme::Area::Settings) {
+        return like_client::nav_item(ui, t, None, label, selected);
+    }
     w::list_row(ui, t, &t.components.settings_nav_item, None, label, "", None, selected)
 }
 
 /// The line between groups of sections.
 pub(crate) fn nav_divider(ui: &mut Ui, t: &Theme) {
+    if t.is_client(ui::theme::Area::Settings) {
+        return like_client::nav_divider(ui, t);
+    }
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
     ui.painter().hline(r.x_range(), r.center().y, egui::Stroke::new(1.0, t.surface_hover));
 }
 
 /// A group of settings ("Profile", "Contact Info").
 pub(crate) fn group<R>(ui: &mut Ui, t: &Theme, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    if t.is_client(ui::theme::Area::Settings) {
+        return like_client::group(ui, t, title, add);
+    }
     w::titled_box(ui, t, &t.components.settings_group, title, "", |ui| {
         ui.spacing_mut().item_spacing.y = t.spacing.md - 1.0;
         if !title.is_empty() {
@@ -316,6 +392,12 @@ fn label_w(ui: &Ui) -> f32 {
 /// One setting: its name (with an "i" explaining it), its value, then
 /// buttons or notes. `value` and `rest` draw left to right.
 pub(crate) fn row(ui: &mut Ui, t: &Theme, label: &str, tip: &str, value: impl FnOnce(&mut Ui), rest: impl FnOnce(&mut Ui)) {
+    if t.is_client(ui::theme::Area::Settings) {
+        return like_client::row(ui, t, label, tip, None, |ui| {
+            value(ui);
+            rest(ui);
+        });
+    }
     row_sized(ui, t, label, tip, 0.0, value, rest);
 }
 
@@ -378,6 +460,14 @@ pub(crate) fn row_sized(ui: &mut Ui, t: &Theme, label: &str, tip: &str, wanted: 
 /// button; true when the button is pressed.
 pub(crate) fn text_row(ui: &mut Ui, t: &Theme, label: &str, tip: &str, value: &str, color: egui::Color32, button: Option<&str>) -> bool {
     let mut clicked = false;
+    if t.is_client(ui::theme::Area::Settings) {
+        like_client::row(ui, t, label, tip, Some((value, color)), |ui| {
+            if let Some(b) = button {
+                clicked = like_client::button(ui, t, b);
+            }
+        });
+        return clicked;
+    }
     let wanted = ui.painter().layout_no_wrap(value.to_string(), t.typography.body_l.font(), color).size().x + 2.0;
     row_sized(
         ui,
@@ -399,12 +489,19 @@ pub(crate) fn text_row(ui: &mut Ui, t: &Theme, label: &str, tip: &str, value: &s
 
 /// The design's secondary button in settings rows.
 pub(crate) fn secondary(ui: &mut Ui, t: &Theme, label: &str) -> bool {
+    if t.is_client(ui::theme::Area::Settings) {
+        return like_client::button(ui, t, label);
+    }
     w::button(ui, t, None, label, w::Kind::Secondary, w::Size::Md).clicked()
 }
 
 /// A switch with a note after it.
-fn switch_row(ui: &mut Ui, t: &Theme, label: &str, note: &str, value: &mut bool) -> bool {
+pub(crate) fn switch_row(ui: &mut Ui, t: &Theme, label: &str, note: &str, value: &mut bool) -> bool {
     let mut changed = false;
+    if t.is_client(ui::theme::Area::Settings) {
+        like_client::row(ui, t, label, note, None, |ui| changed = w::toggle(ui, t, value).changed());
+        return changed;
+    }
     row(
         ui,
         t,
@@ -529,6 +626,16 @@ impl Settings {
     /// danger zone.
     fn account(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         use super::settings_account::AccountView;
+        if t.is_client(ui::theme::Area::Settings) {
+            self.acct.ask_security(ctx);
+            ask_vac(ctx);
+            match like_client::account(ui, t, ctx, &mut self.reveal_account) {
+                Some(like_client::Pick::Privacy) => self.section = Section::Privacy,
+                Some(like_client::Pick::Details) => self.acct.open(AccountView::Details),
+                None => {}
+            }
+            return;
+        }
         let me = ctx.state.persona(ctx.state.steam_id);
         let name = if ctx.state.persona_name.is_empty() { me.name.clone() } else { ctx.state.persona_name.clone() };
         let reveal = &mut self.reveal_account;
@@ -613,11 +720,7 @@ impl Settings {
             }
         });
         group(ui, t, t!("VAC"), |ui| {
-            // The VAC status comes with your profile: ask for it once.
-            static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !ctx.state.profiles.contains_key(&ctx.state.steam_id) && !ASKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                ctx.send(Command::LoadProfile { steam_id: ctx.state.steam_id });
-            }
+            ask_vac(ctx);
             let (vac, color) = match ctx.state.profiles.get(&ctx.state.steam_id) {
                 Some(p) if p.vac_banned => (t!("VAC bans on record").to_string(), t.danger),
                 Some(_) => (t!("No VAC bans on this account").to_string(), t.text),
@@ -687,8 +790,9 @@ impl Settings {
                 }
             });
             if let Some(mut preset) = pick {
-                // Keep the user's own colors and roundness on the new theme.
-                let mine = ui::themes::choice_for(t);
+                // Keep the user's own colors and roundness on the new theme;
+                // how its areas are laid out is the theme's own.
+                let mine = ui::ThemeChoice { areas: None, ..ui::themes::choice_for(t) };
                 ui::themes::apply_overrides(&mut preset, &mine);
                 ctx.act(Action::SetTheme(preset));
             }
@@ -719,6 +823,7 @@ impl Settings {
         }
         let mut theme = t.clone();
         let mine = ui::themes::choice_for(t);
+        self.arrangement(ui, t, &mut theme);
         group(ui, t, t!("Colors"), |ui| {
             row(ui, t, t!("Accent color"), t!("Links, the open section and focus."), |ui| {
                 ui.color_edit_button_srgba(&mut theme.accent);
@@ -733,7 +838,7 @@ impl Settings {
                 row(ui, t, "", "", |ui| {
                     if secondary(ui, t, t!("Use the theme's colors")) {
                         if let Some(base) = ui::themes::find(&t.id) {
-                            theme = base;
+                            theme.tokens = base.tokens;
                         }
                     }
                 }, |_| {});
@@ -767,6 +872,60 @@ impl Settings {
                 }
             }
         });
+    }
+}
+
+impl Settings {
+    /// How each part of the app is laid out: like the official client or
+    /// SteamInRust's own way, all at once or one by one; and the way back to
+    /// the look before this theme.
+    fn arrangement(&self, ui: &mut Ui, t: &Theme, theme: &mut Theme) {
+        use ui::theme::{Area, Areas, Arrangement};
+        let previous = self.flags.lock().unwrap().previous_skin.clone().filter(|p| p.id != t.id);
+        group(ui, t, t!("Layout"), |ui| {
+            ui.add(egui::Label::new(w::body_m(t, t!("Lay the whole app out like Steam, or keep SteamInRust's own layout for some parts. Colors stay the theme's."), t.text_dim)).wrap());
+            ui.add_space(t.spacing.sm);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(t.spacing.sm, t.spacing.sm);
+                for (label, a) in [(t!("Everything like Steam"), Arrangement::Client), (t!("Everything SteamInRust"), Arrangement::App)] {
+                    let all = Areas::all(a);
+                    let kind = if t.layout.areas == all { w::Kind::Primary } else { w::Kind::Secondary };
+                    if w::button(ui, t, None, label, kind, w::Size::Md).clicked() {
+                        theme.layout.areas = all;
+                    }
+                }
+                if let Some(back) = previous.as_ref().and_then(|p| ui::themes::find(&p.id).map(|_| ui::themes::resolve(p)))
+                    && w::button(ui, t, Some(icons::BACK), &t!("Back to the previous look ({name})", name = back.name), w::Kind::Secondary, w::Size::Md).clicked()
+                {
+                    *theme = back;
+                }
+            });
+            ui.add_space(t.spacing.sm);
+            for (area, name, tip) in [
+                (Area::Header, t!("Header"), t!("Menus, sections, notifications and account at the top.")),
+                (Area::Footer, t!("Bottom bar"), t!("Add a Game, downloads and Friends & Chat. SteamInRust's own layout has it in some themes only.")),
+                (Area::Library, t!("Library"), t!("The game list and the library's home.")),
+                (Area::Downloads, t!("Downloads"), ""),
+                (Area::Store, t!("Store"), t!("The bar at the top and the front page.")),
+                (Area::Profile, t!("Profile"), ""),
+                (Area::Settings, t!("Settings"), ""),
+            ] {
+                let mut a = theme.layout.areas.get(area);
+                row(ui, t, name, tip, |ui| {
+                    if w::segmented(ui, t, &mut a, &[(Arrangement::Client, t!("Like Steam")), (Arrangement::App, "SteamInRust")]) {
+                        theme.layout.areas.set(area, a);
+                    }
+                }, |_| {});
+            }
+        });
+    }
+}
+
+/// The VAC status comes with your profile: ask for it once.
+fn ask_vac(ctx: &mut Ctx) {
+    static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !ctx.state.profiles.contains_key(&ctx.state.steam_id) && !ASKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        ctx.send(Command::LoadProfile { steam_id: ctx.state.steam_id });
     }
 }
 
@@ -920,10 +1079,12 @@ fn security(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, pages: &mut super::settings_a
 }
 
 fn notifications(ui: &mut Ui, t: &Theme, flags: &SharedFlags) {
-    let mut f = *flags.lock().unwrap();
+    let mut f = flags.lock().unwrap().clone();
     group(ui, t, t!("Notifications"), |ui| {
         switch_row(ui, t, t!("New chat messages"), t!("Show a pop-up when a friend messages you."), &mut f.toast_messages);
         switch_row(ui, t, t!("Steam notifications"), t!("Show a pop-up for gifts, items, friend requests, sales and more."), &mut f.toast_notifications);
+        switch_row(ui, t, t!("Friend comes online"), t!("Show a pop-up when a friend comes online (works while minimized)."), &mut f.toast_friend_online);
+        switch_row(ui, t, t!("Friend starts playing a game"), t!("Show a pop-up with their avatar and game title when a friend launches a game."), &mut f.toast_friend_game);
     });
     *flags.lock().unwrap() = f;
 }
@@ -940,11 +1101,11 @@ fn library(ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
 }
 
 fn downloads(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags) {
-    let mut f = *flags.lock().unwrap();
+    let mut f = flags.lock().unwrap().clone();
     group(ui, t, t!("Downloads"), |ui| {
         switch_row(ui, t, t!("Automatic updates"), t!("Keep installed games up to date. Turn off to update only when you choose (or when you launch a game)."), &mut f.auto_updates);
         if text_row(ui, t, t!("Download region, speed limit, schedule"), "", "", t.text_dim, Some(t!("Open download settings"))) {
-            ctx.navigate("downloads", None);
+            ctx.navigate("downloads", Some("settings".into()));
         }
     });
     *flags.lock().unwrap() = f;
@@ -962,6 +1123,48 @@ fn compatibility(ui: &mut Ui, t: &Theme) {
         }
         if switch_row(ui, t, t!("Use DXVK for DirectX 10 and 11 games"), t!("Most DirectX 11 games need it to start with Wine. It's downloaded once (3 MB) the first time a game starts. CrossOver has its own and doesn't use it."), &mut cfg.dxvk) {
             let _ = client::compat::save(&cfg);
+        }
+        if runners.iter().any(|r| r.kind == client::compat::Kind::CrossOver) {
+            row(
+                ui,
+                t,
+                &i18n::tr_dyn("CrossOver bottle"),
+                &i18n::tr_dyn("Uses the selected bottle inside CrossOver's configured BottleDir."),
+                |ui| {
+                    let bottles = client::compat::crossover_bottles();
+                    let mut options = vec![(String::new(), format!("Default ({})", client::compat::CROSSOVER_BOTTLE))];
+                    for b in bottles {
+                        if b != client::compat::CROSSOVER_BOTTLE {
+                            options.push((b.clone(), b));
+                        }
+                    }
+                    let mut pick = cfg.crossover_bottle.clone();
+                    let width = ui.available_width().min(260.0);
+                    if w::select(ui, t, &mut pick, &options, width) {
+                        cfg.crossover_bottle = pick;
+                        let _ = client::compat::save(&cfg);
+                    }
+                },
+                |_| {},
+            );
+            if switch_row(
+                ui,
+                t,
+                &i18n::tr_dyn("Force WINEMSYNC/WINEESYNC on CrossOver"),
+                &i18n::tr_dyn("Off by default so CrossOver's own bottle synchronization settings are respected."),
+                &mut cfg.force_sync_env,
+            ) {
+                let _ = client::compat::save(&cfg);
+            }
+            if let Some(bottle_path) = client::compat::crossover_bottle() {
+                let metal_gl = if client::compat::detect_winemetalgl(&bottle_path) { "detected" } else { "not detected" };
+                let sync_mode = if cfg.force_sync_env { "forced WINEMSYNC+WINEESYNC" } else { "CrossOver bottle default" };
+                ui.label(w::body_s(
+                    t,
+                    format!("Bottle: {} · WineMetalGL: {metal_gl} · Sync: {sync_mode}", bottle_path.display()),
+                    t.text_faint,
+                ));
+            }
         }
         if runners.is_empty() {
             row(ui, t, t!("Compatibility tools"), "", |ui| {
@@ -992,7 +1195,7 @@ fn compatibility(ui: &mut Ui, t: &Theme) {
 }
 
 fn cloud(ui: &mut Ui, t: &Theme, flags: &SharedFlags) {
-    let mut f = *flags.lock().unwrap();
+    let mut f = flags.lock().unwrap().clone();
     group(ui, t, t!("Cloud"), |ui| {
         ui.label(w::body_m(t, t!("Steam Cloud keeps your game data the same on every PC."), t.text_dim));
         switch_row(ui, t, t!("Steam Cloud"), t!("Enable Steam Cloud for games that support it. Each game can also be turned off in its Properties."), &mut f.cloud);
@@ -1000,15 +1203,20 @@ fn cloud(ui: &mut Ui, t: &Theme, flags: &SharedFlags) {
     *flags.lock().unwrap() = f;
 }
 
-fn accessibility(ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+fn accessibility(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags) {
+    let mut f = flags.lock().unwrap().clone();
     group(ui, t, t!("Accessibility"), |ui| {
         row(ui, t, t!("Interface size"), t!("Makes text and everything else bigger or smaller."), |ui| {
             let mut zoom = ctx.zoom;
-            if ui.add(egui::Slider::new(&mut zoom, 0.8..=1.6).step_by(0.05).custom_formatter(|v, _| format!("{:.0}%", v * 100.0))).changed() {
+            if ui.add(egui::Slider::new(&mut zoom, 0.8..=1.6).step_by(0.05).custom_formatter(|v, _| format!("{:.0}%", v * 100.0))).drag_stopped() {
                 ctx.act(Action::SetZoom(zoom));
             }
         }, |_| {});
+        row(ui, t, t!("Scroll speed"), t!("How fast pages scroll with the mouse wheel or trackpad."), |ui| {
+            ui.add(egui::Slider::new(&mut f.scroll_speed, 0.5..=3.0).step_by(0.25).custom_formatter(|v, _| format!("{v:.2}x")));
+        }, |_| {});
     });
+    *flags.lock().unwrap() = f;
 }
 
 fn language(ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
@@ -1025,10 +1233,14 @@ fn language(ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
 }
 
 fn interface(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags, handler: &mut Option<bool>) {
-    let mut f = *flags.lock().unwrap();
+    let mut f = flags.lock().unwrap().clone();
     group(ui, t, t!("Interface"), |ui| {
         switch_row(ui, t, t!("Close to tray"), t!("Keep SteamInRust running in the system tray when you close the window."), &mut f.close_to_tray);
+        if cfg!(windows) {
+            switch_row(ui, t, t!("Close Steam after the game"), t!("Games with anti-cheat run through the official Steam client. If SteamInRust started it for the game, it closes again a few seconds after the game does."), &mut f.close_steam);
+        }
         switch_row(ui, t, t!("Ask which account to use"), t!("Show the account picker at startup instead of signing in automatically."), &mut f.ask_account);
+        switch_row(ui, t, t!("Start SteamInRust in Big Picture"), t!("Open Big Picture fullscreen when SteamInRust starts."), &mut f.start_big_picture);
         let mut on = *handler.get_or_insert_with(crate::links::is_default_handler);
         if switch_row(ui, t, t!("Open steam:// links"), t!("Store buttons, desktop shortcuts and links like steam://rungameid/570 will open here. Turning it off gives them back to the official Steam client."), &mut on) {
             let r = if on { crate::links::register() } else { crate::links::unregister() };
@@ -1051,13 +1263,42 @@ fn interface(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags, handler
 }
 
 fn overlay(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags) {
+    let mut f = flags.lock().unwrap().clone();
     group(ui, t, t!("In-game overlay"), |ui| {
-        ui.label(w::heading_s(t, t!("Shift+Tab"), t.text));
         ui.add(egui::Label::new(w::body_m(
             t,
-            t!("While a game you started from SteamInRust is running, press Shift+Tab to open the overlay: friends, chat, achievements, guides, notes and more. In most Windows games (Direct3D 11) it's drawn inside the game, so it works in exclusive fullscreen too. Other games get it as a window over the game."),
+            t!("While a game you started from SteamInRust is running, press the shortcut to open the overlay: friends, chat, achievements, guides, notes and more. In most Windows games (Direct3D 11) it's drawn inside the game, so it works in exclusive fullscreen too. Other games get it as a window over the game."),
             t.text_dim,
         )).wrap());
+        ui.add_space(t.spacing.md);
+        let capturing = capturing(ui, "overlay");
+        let shown = if capturing { t!("Press the keys…").to_string() } else { hotkey_label(&f.overlay_hotkey) };
+        row(
+            ui,
+            t,
+            t!("Open the overlay"),
+            t!("Works inside the game. Shift+Tab is Steam's; pick another if the game uses it."),
+            |ui| {
+                ui.add(egui::Label::new(w::heading_s(t, &shown, if capturing { t.text_faint } else { t.text })));
+            },
+            |ui| {
+                let label = if capturing { t!("Cancel") } else { t!("Change") };
+                if secondary(ui, t, label) {
+                    set_capturing(ui, "overlay", !capturing);
+                }
+            },
+        );
+        if capturing {
+            match capture(ui) {
+                Some(hotkey) => {
+                    f.overlay_hotkey = hotkey.into_string();
+                    set_capturing(ui, "overlay", false);
+                }
+                // Escape gives up.
+                None if ui.input(|i| i.key_pressed(egui::Key::Escape)) => set_capturing(ui, "overlay", false),
+                None => {}
+            }
+        }
         ui.add_space(t.spacing.md);
         if w::button(ui, t, Some(icons::EYE), t!("Preview overlay"), w::Kind::Secondary, w::Size::Md).clicked() {
             ctx.act(Action::ToggleOverlay);
@@ -1066,11 +1307,39 @@ fn overlay(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags) {
     group(ui, t, t!("Screenshots"), |ui| {
         ui.add(egui::Label::new(w::body_m(
             t,
-            t!("Press F12 in a game to take a screenshot. It's saved in Steam's screenshot folder, where Steam can upload it to your profile."),
+            t!("Press the screenshot key in a game to take a screenshot. It's saved in Steam's screenshot folder, where Steam can upload it to your profile."),
             t.text_dim,
         )).wrap());
+        ui.add_space(t.spacing.md);
+        let capturing = capturing(ui, "screenshot");
+        let shown = if capturing { t!("Press the keys…").to_string() } else { hotkey_label(&f.screenshot_hotkey) };
+        row(
+            ui,
+            t,
+            t!("Take a screenshot"),
+            t!("F12 is Steam's; pick another if the game uses it. A change applies to the next game you start."),
+            |ui| {
+                ui.add(egui::Label::new(w::heading_s(t, &shown, if capturing { t.text_faint } else { t.text })));
+            },
+            |ui| {
+                let label = if capturing { t!("Cancel") } else { t!("Change") };
+                if secondary(ui, t, label) {
+                    set_capturing(ui, "screenshot", !capturing);
+                }
+            },
+        );
+        if capturing {
+            match capture(ui) {
+                Some(hotkey) => {
+                    f.screenshot_hotkey = hotkey.into_string();
+                    set_capturing(ui, "screenshot", false);
+                }
+                // Escape gives up.
+                None if ui.input(|i| i.key_pressed(egui::Key::Escape)) => set_capturing(ui, "screenshot", false),
+                None => {}
+            }
+        }
     });
-    let mut f = *flags.lock().unwrap();
     group(ui, t, t!("FPS counter"), |ui| {
         ui.add(egui::Label::new(w::body_m(t, t!("Shows how many frames per second the game draws, in a corner of the screen."), t.text_dim)).wrap());
         ui.add_space(t.spacing.sm);
@@ -1089,6 +1358,281 @@ fn overlay(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags) {
         });
     });
     *flags.lock().unwrap() = f;
+}
+
+/// Where the "press the keys" state lives between frames (`slot` keeps the
+/// overlay's and the screenshot key's apart).
+fn capture_id(slot: &str) -> egui::Id {
+    egui::Id::unique(("settings-hotkey-capture", slot))
+}
+
+fn capturing(ui: &Ui, slot: &str) -> bool {
+    ui.ctx().data(|d| d.get_temp::<bool>(capture_id(slot))).unwrap_or(false)
+}
+
+fn set_capturing(ui: &Ui, slot: &str, on: bool) {
+    ui.ctx().data_mut(|d| d.insert_temp(capture_id(slot), on));
+    ui.ctx().request_repaint();
+}
+
+/// The key pressed in this frame, as the shortcut it makes.
+fn capture(ui: &Ui) -> Option<global_hotkey::hotkey::HotKey> {
+    use global_hotkey::hotkey::{HotKey, Modifiers};
+    let mut made = None;
+    ui.input(|i| {
+        for e in &i.events {
+            let egui::Event::Key { key, pressed: true, modifiers, .. } = e else { continue };
+            let Some(code) = code_for(*key) else { continue };
+            let mut mods = Modifiers::empty();
+            if modifiers.shift {
+                mods |= Modifiers::SHIFT;
+            }
+            if modifiers.ctrl {
+                mods |= Modifiers::CONTROL;
+            }
+            if modifiers.alt {
+                mods |= Modifiers::ALT;
+            }
+            // Cmd on a Mac (Ctrl is its own modifier there).
+            if modifiers.mac_cmd {
+                mods |= Modifiers::META;
+            }
+            made = Some(HotKey::new(Some(mods), code));
+        }
+    });
+    made
+}
+
+/// The keys a shortcut can use, in W3C key names (`keyboard_types::Code`).
+const HOTKEY_KEYS: &[(egui::Key, &str)] = &[
+    (egui::Key::A, "KeyA"),
+    (egui::Key::B, "KeyB"),
+    (egui::Key::C, "KeyC"),
+    (egui::Key::D, "KeyD"),
+    (egui::Key::E, "KeyE"),
+    (egui::Key::F, "KeyF"),
+    (egui::Key::G, "KeyG"),
+    (egui::Key::H, "KeyH"),
+    (egui::Key::I, "KeyI"),
+    (egui::Key::J, "KeyJ"),
+    (egui::Key::K, "KeyK"),
+    (egui::Key::L, "KeyL"),
+    (egui::Key::M, "KeyM"),
+    (egui::Key::N, "KeyN"),
+    (egui::Key::O, "KeyO"),
+    (egui::Key::P, "KeyP"),
+    (egui::Key::Q, "KeyQ"),
+    (egui::Key::R, "KeyR"),
+    (egui::Key::S, "KeyS"),
+    (egui::Key::T, "KeyT"),
+    (egui::Key::U, "KeyU"),
+    (egui::Key::V, "KeyV"),
+    (egui::Key::W, "KeyW"),
+    (egui::Key::X, "KeyX"),
+    (egui::Key::Y, "KeyY"),
+    (egui::Key::Z, "KeyZ"),
+    (egui::Key::Num0, "Digit0"),
+    (egui::Key::Num1, "Digit1"),
+    (egui::Key::Num2, "Digit2"),
+    (egui::Key::Num3, "Digit3"),
+    (egui::Key::Num4, "Digit4"),
+    (egui::Key::Num5, "Digit5"),
+    (egui::Key::Num6, "Digit6"),
+    (egui::Key::Num7, "Digit7"),
+    (egui::Key::Num8, "Digit8"),
+    (egui::Key::Num9, "Digit9"),
+    (egui::Key::F1, "F1"),
+    (egui::Key::F2, "F2"),
+    (egui::Key::F3, "F3"),
+    (egui::Key::F4, "F4"),
+    (egui::Key::F5, "F5"),
+    (egui::Key::F6, "F6"),
+    (egui::Key::F7, "F7"),
+    (egui::Key::F8, "F8"),
+    (egui::Key::F9, "F9"),
+    (egui::Key::F10, "F10"),
+    (egui::Key::F11, "F11"),
+    (egui::Key::F12, "F12"),
+    (egui::Key::Tab, "Tab"),
+    (egui::Key::Space, "Space"),
+    (egui::Key::Enter, "Enter"),
+    (egui::Key::Escape, "Escape"),
+    (egui::Key::Backspace, "Backspace"),
+    (egui::Key::Insert, "Insert"),
+    (egui::Key::Delete, "Delete"),
+    (egui::Key::Home, "Home"),
+    (egui::Key::End, "End"),
+    (egui::Key::PageUp, "PageUp"),
+    (egui::Key::PageDown, "PageDown"),
+    (egui::Key::ArrowUp, "ArrowUp"),
+    (egui::Key::ArrowDown, "ArrowDown"),
+    (egui::Key::ArrowLeft, "ArrowLeft"),
+    (egui::Key::ArrowRight, "ArrowRight"),
+    (egui::Key::Minus, "Minus"),
+    (egui::Key::Plus, "Equal"),
+    (egui::Key::Equals, "Equal"),
+    (egui::Key::Comma, "Comma"),
+    (egui::Key::Period, "Period"),
+    (egui::Key::Slash, "Slash"),
+    (egui::Key::Backslash, "Backslash"),
+    (egui::Key::Semicolon, "Semicolon"),
+    (egui::Key::Quote, "Quote"),
+    (egui::Key::Backtick, "Backquote"),
+    (egui::Key::OpenBracket, "BracketLeft"),
+    (egui::Key::CloseBracket, "BracketRight"),
+    (egui::Key::CapsLock, "CapsLock"),
+    (egui::Key::NumLock, "NumLock"),
+    (egui::Key::ScrollLock, "ScrollLock"),
+    (egui::Key::PrintScreen, "PrintScreen"),
+    (egui::Key::Pause, "Pause"),
+];
+
+fn code_for(key: egui::Key) -> Option<global_hotkey::hotkey::Code> {
+    HOTKEY_KEYS.iter().find(|(k, _)| *k == key)?.1.parse().ok()
+}
+
+/// A shortcut as the player reads it: `"shift+Tab"` is "Shift + Tab".
+pub(crate) fn hotkey_label(spec: &str) -> String {
+    use global_hotkey::hotkey::{HotKey, Modifiers};
+    let Ok(hotkey) = spec.parse::<HotKey>() else { return spec.to_string() };
+    let mut parts = Vec::new();
+    if hotkey.mods.contains(Modifiers::SHIFT) {
+        parts.push("Shift".to_string());
+    }
+    if hotkey.mods.contains(Modifiers::CONTROL) {
+        parts.push("Ctrl".to_string());
+    }
+    if hotkey.mods.contains(Modifiers::ALT) {
+        parts.push("Alt".to_string());
+    }
+    if hotkey.mods.contains(Modifiers::META) {
+        parts.push(if cfg!(target_os = "macos") { "Cmd".to_string() } else { "Win".to_string() });
+    }
+    parts.push(key_label(hotkey.key));
+    parts.join(" + ")
+}
+
+fn key_label(code: global_hotkey::hotkey::Code) -> String {
+    let name = code.to_string();
+    if let Some(letter) = name.strip_prefix("Key") {
+        return letter.to_string();
+    }
+    if let Some(digit) = name.strip_prefix("Digit") {
+        return digit.to_string();
+    }
+    if let Some(n) = name.strip_prefix("Numpad") {
+        return format!("Num {n}");
+    }
+    match name.as_str() {
+        "ArrowUp" => "↑".to_string(),
+        "ArrowDown" => "↓".to_string(),
+        "ArrowLeft" => "←".to_string(),
+        "ArrowRight" => "→".to_string(),
+        "Backquote" => "`".to_string(),
+        "Minus" => "-".to_string(),
+        "Equal" => "=".to_string(),
+        "BracketLeft" => "[".to_string(),
+        "BracketRight" => "]".to_string(),
+        "Backslash" => "\\".to_string(),
+        "Semicolon" => ";".to_string(),
+        "Quote" => "'".to_string(),
+        "Comma" => ",".to_string(),
+        "Period" => ".".to_string(),
+        "Slash" => "/".to_string(),
+        _ => name,
+    }
+}
+
+fn controller_section(ui: &mut Ui, t: &Theme, fw_state: &crate::controller_fw::SharedState) {
+    let ctx = ui.ctx().clone();
+    let snap = fw_state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let busy = snap.checking || snap.updating_serial.is_some();
+
+    group(ui, t, &i18n::tr_dyn("Steam Controller (2026)"), |ui| {
+        ui.label(w::body_m(
+            t,
+            i18n::tr_dyn("Steam Controller (2026) and its wireless adapter work directly in Big Picture without the official Steam client."),
+            t.text_dim,
+        ));
+        ui.add_space(t.spacing.sm);
+        #[cfg(windows)]
+        {
+            let count = sonypad::triton::connected().count();
+            let status = if count == 0 {
+                i18n::tr_dyn("No Steam Controller (2026) detected.").to_string()
+            } else {
+                format!("{count} controller interface(s) detected")
+            };
+            ui.label(w::body_m(t, status, if count > 0 { t.accent } else { t.text_dim }));
+        }
+        #[cfg(not(windows))]
+        {
+            ui.label(w::body_m(t, i18n::tr_dyn("Direct HID support and firmware updates are currently Windows-only."), t.text_dim));
+        }
+    });
+
+    ui.add_space(t.spacing.md);
+
+    group(ui, t, &i18n::tr_dyn("Firmware Updates"), |ui| {
+        if let Some(ref exe) = snap.updater_path {
+            ui.label(w::body_s(t, format!("Updater: {}", exe.display()), t.text_dim));
+        } else {
+            ui.label(w::body_m(
+                t,
+                i18n::tr_dyn("Valve's standalone hardwareupdater.exe was not found. Install it under Steam's bin/hardwareupdater folder or SteamInRust's config/hardwareupdater folder to check and flash controller firmware."),
+                t.text_dim,
+            ));
+        }
+        ui.add_space(t.spacing.sm);
+
+        let check_label = if snap.checking {
+            i18n::tr_dyn("Checking…")
+        } else {
+            i18n::tr_dyn("Check for updates")
+        };
+        if ui.add_enabled(!busy, egui::Button::new(check_label)).clicked() {
+            crate::controller_fw::check_updates(fw_state.clone(), ctx.clone());
+        }
+
+        if let Some(ref err) = snap.error {
+            ui.add_space(t.spacing.sm);
+            ui.label(w::body_m(t, err, t.danger));
+        }
+        if let Some(ref ok) = snap.last_success {
+            ui.add_space(t.spacing.sm);
+            ui.label(w::body_m(t, ok, t.accent));
+        }
+
+        if let Some(ref sn) = snap.updating_serial {
+            ui.add_space(t.spacing.md);
+            ui.label(w::body_m(t, i18n::tr_dyn("Do not unplug the controller while updating."), t.danger));
+            ui.add_space(t.spacing.xs);
+            ui.add(egui::ProgressBar::new(snap.progress as f32 / 100.0).show_percentage().text(format!("{} ({sn})", snap.stage)));
+        }
+
+        if !snap.devices.is_empty() {
+            ui.add_space(t.spacing.md);
+            for dev in &snap.devices {
+                let title = if dev.name.is_empty() { &dev.kind } else { &dev.name };
+                let desc = if dev.has_update() {
+                    if dev.must_update {
+                        format!("{} · SN {} · FW {} → {} (Required)", title, dev.serial_number, dev.current_ts, dev.update_ts)
+                    } else {
+                        format!("{} · SN {} · FW {} → {}", title, dev.serial_number, dev.current_ts, dev.update_ts)
+                    }
+                } else {
+                    format!("{} · SN {} · FW {} (Up to date)", title, dev.serial_number, dev.current_ts)
+                };
+                ui.horizontal(|ui| {
+                    ui.label(w::body_m(t, desc, if dev.must_update { t.danger } else { t.text }));
+                    if dev.has_update() && ui.add_enabled(!busy, egui::Button::new(i18n::tr_dyn("Update firmware"))).clicked() {
+                        crate::controller_fw::start_update(fw_state.clone(), dev.serial_number.clone(), ctx.clone());
+                    }
+                });
+                ui.add_space(t.spacing.xs);
+            }
+        }
+    });
 }
 
 fn folders(ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {

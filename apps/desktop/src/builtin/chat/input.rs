@@ -63,7 +63,7 @@ pub(super) fn composer(ui: &mut Ui, t: &Theme, env: &Env, to: ChatTarget, input:
                 if preview.as_deref() == Some("picker") {
                     egui::Popup::open_id(ui.ctx(), egui::Id::unique(("chat-picker", to)));
                 }
-                egui::Popup::menu(&smile).id(egui::Id::unique(("chat-picker", to))).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| picker(ui, t, env, to, input, mem));
+                egui::Popup::menu(&smile).id(egui::Id::unique(("chat-picker", to))).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| w::menu_panel(ui, t, |ui| picker(ui, t, env, to, input, mem)));
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let before = input.len();
                     let te = ui
@@ -349,8 +349,12 @@ fn grid(ui: &mut Ui, t: &Theme, items: &[(String, bool)], size: f32) -> Option<(
             if resp.hovered() {
                 ui.painter().rect_filled(r, t.corner_small(), t.surface_hover);
             }
-            let url = if *sticker { model::chat::sticker_url(name) } else { model::chat::emoticon_url(name, false) };
-            egui::Image::new(url).paint_at(ui, r.shrink(t.spacing.xs / 2.0));
+            let image = r.shrink(t.spacing.xs / 2.0);
+            if *sticker {
+                crate::builtin::emoticons::sticker_cell(ui, t, image, name);
+            } else {
+                crate::builtin::emoticons::cell(ui, t, image, name);
+            }
             let tip = if *sticker { name.clone() } else { format!(":{name}:") };
             if resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 clicked = Some((name.clone(), *sticker));
@@ -446,13 +450,20 @@ fn picker(ui: &mut Ui, t: &Theme, env: &Env, to: ChatTarget, input: &mut String,
     w::search(ui, t, &mut mem.picker_search, t!("Search"), width);
     ui.add_space(t.spacing.xs);
     let q = mem.picker_search.trim().to_lowercase();
-    let Some(e) = env.state.emoticons.clone() else {
+    let inventory = env.state.emoticons.as_ref();
+    if inventory.is_none() {
         ui.horizontal(|ui| {
             ui.spinner();
             ui.label(w::body_s(t, t!("Loading your emoticons…"), t.text_dim));
         });
-        return;
-    };
+        if mem.picker_tab != PickerTab::Emoticons {
+            return;
+        }
+    }
+    // Unicode emoji can be inserted even when Steam hasn't supplied the
+    // account's owned emoticons yet.
+    let empty_inventory = model::Emoticons::default();
+    let e = inventory.unwrap_or(&empty_inventory);
     let matches = |n: &str| q.is_empty() || n.to_lowercase().contains(&q);
     let empty = |ui: &mut Ui, text: &str| {
         ui.add(egui::Label::new(w::body_s(t, text, t.text_dim)).wrap());
@@ -475,7 +486,7 @@ fn picker(ui: &mut Ui, t: &Theme, env: &Env, to: ChatTarget, input: &mut String,
             }
             PickerTab::Emoticons => {
                 let items: Vec<(String, bool)> = e.emoticons.iter().filter(|x| matches(&x.name)).map(|x| (x.name.clone(), false)).collect();
-                if e.emoticons.is_empty() {
+                if inventory.is_some() && e.emoticons.is_empty() {
                     empty(ui, t!("You don't have any emoticons yet. You get them from trading cards and the Points Shop."));
                 }
                 if let Some((n, _)) = grid(ui, t, &items, t.dense(34.0)) {
@@ -567,17 +578,17 @@ fn attach_menu(ui: &mut Ui, t: &Theme, env: &Env, to: ChatTarget, mem: &mut Chat
             mem.share_trade = true;
             ui.close();
         }
-        ui.separator();
+        w::menu_line(ui, t);
         let (label, exclude): (&str, Vec<model::SteamId>) = match to {
             ChatTarget::Friend(f) => (t!("Invite a friend (makes a group chat)"), vec![f]),
             ChatTarget::Group { group, .. } => (t!("Invite a friend"), env.state.chat_group_members.get(&group).cloned().unwrap_or_default()),
         };
-        ui.menu_button(format!("{}  {label}", icons::USER_PLUS), |ui| {
+        w::sub_menu(ui, t, icons::USER_PLUS, label, |ui| {
             let mut friends = env.state.friend_list();
             friends.retain(|p| !exclude.contains(&p.steam_id));
             friends.sort_by_key(|p| (p.state == model::PersonaState::Offline, p.display_name().to_lowercase()));
             if friends.is_empty() {
-                ui.label(w::body_s(t, t!("Everyone's already here"), t.text_dim));
+                w::menu_note(ui, t, w::body_s(t, t!("Everyone's already here"), t.text_dim));
             }
             egui::ScrollArea::vertical().max_height(t.dense(300.0)).show(ui, |ui| {
                 for p in friends {

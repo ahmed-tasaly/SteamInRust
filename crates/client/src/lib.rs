@@ -28,6 +28,7 @@ pub mod social;
 pub mod cloud;
 pub mod collections;
 pub mod friends_add;
+pub mod friends_play;
 pub mod discovery;
 pub mod wishlist;
 pub mod points;
@@ -46,6 +47,8 @@ mod notify;
 pub mod offline;
 pub mod support;
 mod pics;
+#[cfg(windows)]
+mod process_access;
 mod session;
 pub mod state;
 pub mod store;
@@ -56,7 +59,7 @@ pub mod screenshots;
 pub mod store_user;
 
 pub use auth::Guard;
-pub use launch::{LaunchArgs, LaunchMode, STEAM_DRM, mode as launch_mode, mode_cached as launch_mode_cached, mode_peek as launch_mode_peek, safe_connect_args};
+pub use launch::{LaunchArgs, LaunchMode, STEAM_DRM, mode as launch_mode, mode_cached as launch_mode_cached, mode_peek as launch_mode_peek, safe_connect_args, set_close_steam};
 pub use state::State;
 pub use store::SavedAccount;
 
@@ -93,11 +96,26 @@ pub enum Command {
     LaunchWithoutCloud { app_id: AppId, install_dir: PathBuf, args: LaunchArgs },
     /// Where Steam keeps `userdata`, and games with Steam Cloud turned off.
     CloudSettings { steam_root: Option<PathBuf>, disabled: Vec<AppId> },
+    /// Games the player turned Steam Input on or off for. The others follow
+    /// Steam's default.
+    SteamInputSettings { on: Vec<AppId>, off: Vec<AppId> },
     /// Sync a game's saves now. Conflicts listed in `keep_local` are uploaded,
     /// in `keep_cloud` downloaded. `then_launch` starts the game afterwards.
     CloudSync { app_id: AppId, install_dir: PathBuf, mode: cloud::Mode, keep_local: Vec<String>, keep_cloud: Vec<String>, then_launch: Option<LaunchArgs> },
     /// Close a running game (and the processes it started).
     StopGame { app_id: AppId },
+    /// Farm hours in these games without launching them: Steam is told
+    /// they're being played. Starts a fresh session (timers at 0),
+    /// replacing any running one; empty stops it. `duration` stops it after
+    /// that many seconds of active farming.
+    IdleStart { app_ids: Vec<AppId>, duration: Option<u64>, pause_on_launch: bool },
+    /// Change the games farmed while idle farming (timers of games that stay
+    /// keep going, new ones start at 0). Empty stops it.
+    IdleGames { app_ids: Vec<AppId> },
+    /// Change idle farming's options while it runs.
+    IdleOptions { pause_on_launch: bool, duration: Option<u64> },
+    /// Stop idle farming.
+    IdleStop,
     /// For developers: let a game started by hand (a debugger, a test probe)
     /// use this session's Steam features. Answered with
     /// [`Event::GameAttached`]; nothing is reported to Steam as played.
@@ -238,6 +256,12 @@ pub enum Command {
     LoadAchievementProgress { app_ids: Vec<AppId> },
     /// A game's achievements with which ones you've unlocked.
     LoadAchievements { app_id: AppId, language: String },
+    /// Which friends play, played, own or wish for a game.
+    LoadFriendsPlay { app_id: AppId },
+    /// Unlock or lock/remove an achievement by API name or localized display name.
+    SetAchievement { app_id: AppId, name: String, unlocked: bool },
+    /// Reset a game's stats (and optionally its achievements too).
+    ResetStats { app_id: AppId, achievements_too: bool },
     /// Redeem a product key (CD key).
     ActivateKey { key: String },
     /// Install or update a game (queued; one download runs at a time).
@@ -257,6 +281,12 @@ pub enum Command {
     DownloadRegion { cell_id: Option<u32>, host: Option<String> },
     /// Speed limit (KB/s, 0 = none) and parallel chunk downloads.
     DownloadLimits { limit_kbps: u64, concurrency: u32 },
+    /// Whether updates write just what changed into the installed files, and
+    /// keep a journal to take that back. For downloads started from now on.
+    UpdateInPlace { on: bool, journal: bool },
+    /// The hours automatic updates may run in: from, to (0-23, local time;
+    /// `None` = any time). See [`download::InstallRequest::auto`].
+    UpdateHours(Option<(u8, u8)>),
     /// Unsubscribe from a workshop item (Steam removes it from the game).
     UnsubscribeWorkshop { app_id: AppId, file_id: u64 },
     /// Browse a game's Workshop. `query_type` is Steam's
@@ -379,8 +409,13 @@ impl std::fmt::Debug for Command {
             Command::Launch { app_id, install_dir, args } => f.debug_struct("Launch").field("app_id", app_id).field("install_dir", install_dir).field("args", args).finish(),
             Command::LaunchWithoutCloud { app_id, install_dir, args } => f.debug_struct("LaunchWithoutCloud").field("app_id", app_id).field("install_dir", install_dir).field("args", args).finish(),
             Command::CloudSettings { steam_root, disabled } => f.debug_struct("CloudSettings").field("steam_root", steam_root).field("disabled", disabled).finish(),
+            Command::SteamInputSettings { on, off } => f.debug_struct("SteamInputSettings").field("on", on).field("off", off).finish(),
             Command::CloudSync { app_id, install_dir, mode, keep_local, keep_cloud, then_launch } => f.debug_struct("CloudSync").field("app_id", app_id).field("install_dir", install_dir).field("mode", mode).field("keep_local", keep_local).field("keep_cloud", keep_cloud).field("then_launch", then_launch).finish(),
             Command::StopGame { app_id } => f.debug_struct("StopGame").field("app_id", app_id).finish(),
+            Command::IdleStart { app_ids, duration, pause_on_launch } => f.debug_struct("IdleStart").field("app_ids", app_ids).field("duration", duration).field("pause_on_launch", pause_on_launch).finish(),
+            Command::IdleGames { app_ids } => f.debug_struct("IdleGames").field("app_ids", app_ids).finish(),
+            Command::IdleOptions { pause_on_launch, duration } => f.debug_struct("IdleOptions").field("pause_on_launch", pause_on_launch).field("duration", duration).finish(),
+            Command::IdleStop => f.write_str("IdleStop"),
             Command::AttachGame { app_id, install_dir } => f.debug_struct("AttachGame").field("app_id", app_id).field("install_dir", install_dir).finish(),
             Command::JoinRunningGame { app_id, friend, connect } => f.debug_struct("JoinRunningGame").field("app_id", app_id).field("friend", friend).field("connect", connect).finish(),
             Command::SendMessage { to, text } => f.debug_struct("SendMessage").field("to", to).field("text", text).finish(),
@@ -448,6 +483,9 @@ impl std::fmt::Debug for Command {
             Command::LoadPlayerGames { steam_id, language } => f.debug_struct("LoadPlayerGames").field("steam_id", steam_id).field("language", language).finish(),
             Command::LoadAchievementProgress { app_ids } => f.debug_struct("LoadAchievementProgress").field("app_ids", app_ids).finish(),
             Command::LoadAchievements { app_id, language } => f.debug_struct("LoadAchievements").field("app_id", app_id).field("language", language).finish(),
+            Command::LoadFriendsPlay { app_id } => f.debug_struct("LoadFriendsPlay").field("app_id", app_id).finish(),
+            Command::SetAchievement { app_id, name, unlocked } => f.debug_struct("SetAchievement").field("app_id", app_id).field("name", name).field("unlocked", unlocked).finish(),
+            Command::ResetStats { app_id, achievements_too } => f.debug_struct("ResetStats").field("app_id", app_id).field("achievements_too", achievements_too).finish(),
             Command::ActivateKey { .. } => f.debug_struct("ActivateKey").field("key", &"[REDACTED]").finish(),
             Command::Install(req) => f.debug_tuple("Install").field(req).finish(),
             Command::PauseDownload { app_id } => f.debug_struct("PauseDownload").field("app_id", app_id).finish(),
@@ -457,7 +495,9 @@ impl std::fmt::Debug for Command {
             Command::DownloadNow { app_id } => f.debug_struct("DownloadNow").field("app_id", app_id).finish(),
             Command::ProbeRegions => f.write_str("ProbeRegions"),
             Command::DownloadRegion { cell_id, host } => f.debug_struct("DownloadRegion").field("cell_id", cell_id).field("host", host).finish(),
+            Command::UpdateInPlace { on, journal } => f.debug_struct("UpdateInPlace").field("on", on).field("journal", journal).finish(),
             Command::DownloadLimits { limit_kbps, concurrency } => f.debug_struct("DownloadLimits").field("limit_kbps", limit_kbps).field("concurrency", concurrency).finish(),
+            Command::UpdateHours(hours) => f.debug_tuple("UpdateHours").field(hours).finish(),
             Command::UnsubscribeWorkshop { app_id, file_id } => f.debug_struct("UnsubscribeWorkshop").field("app_id", app_id).field("file_id", file_id).finish(),
             Command::WorkshopQuery { request_id, app_id, query_type, page, search, days, tags } => f.debug_struct("WorkshopQuery").field("request_id", request_id).field("app_id", app_id).field("query_type", query_type).field("page", page).field("search", search).field("days", days).field("tags", tags).finish(),
             Command::WorkshopSubscribe { app_id, file_id } => f.debug_struct("WorkshopSubscribe").field("app_id", app_id).field("file_id", file_id).finish(),
@@ -509,6 +549,27 @@ impl std::fmt::Debug for Command {
             Command::VoiceConnectionTest => f.write_str("VoiceConnectionTest"),
             Command::Voice(op) => f.debug_tuple("Voice").field(op).finish(),
         }
+    }
+}
+
+/// Idle farming: games reported as played without starting them. Seconds
+/// are how long each game has been farmed in this session (paused time
+/// doesn't count); `elapsed` is the active time since it started.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdleStatus {
+    pub games: Vec<(AppId, u64)>,
+    pub elapsed: u64,
+    pub duration: Option<u64>,
+    pub paused_for: Option<AppId>,
+    pub pause_on_launch: bool,
+    /// The stop-after timer ended the session (only on that event).
+    pub timed_out: bool,
+}
+
+impl IdleStatus {
+    /// Farming at least one game (possibly paused for a launched one).
+    pub fn active(&self) -> bool {
+        !self.games.is_empty()
     }
 }
 
@@ -564,6 +625,9 @@ pub enum Event {
     /// wasn't started because of conflicts (its launch arguments).
     CloudReport { report: model::CloudReport, held_launch: Option<LaunchArgs> },
     GameStopped { app_id: AppId },
+    /// Idle farming state (full status): which games are farmed without
+    /// launching them and how long each has gone, or that it stopped.
+    Idle(IdleStatus),
     /// The running game entered (`Some`) or left a matchmaking lobby, so
     /// friends can be invited to it.
     GameLobby { app_id: AppId, lobby: Option<u64> },
@@ -615,11 +679,11 @@ pub enum Event {
     SteamCollections(Result<Vec<model::SteamCollection>, String>),
     /// Result of [`Command::SaveSteamCollections`].
     SteamCollectionsSaved(Result<(), String>),
-    /// Comments on a profile, or why they can't be shown (private, turned off).
-    Comments { steam_id: SteamId, result: Result<model::Comments, String> },
+    /// The profile wall as Steam exposes it to this viewer, if present.
+    Comments { steam_id: SteamId, result: Result<Option<social::ProfileWall>, String> },
     QuickInvite(Result<model::QuickInvite, String>),
     QuickInviteRedeemed { steam_id: SteamId, result: Result<(), String> },
-    UserSearch(Result<model::UserSearch, String>),
+    UserSearch { text: String, result: Result<model::UserSearch, String> },
     CommentPosted { steam_id: SteamId, result: Result<(), String> },
     ServerInfo { addr: String, result: Result<crate::a2s::ServerInfo, String> },
     Blocked { steam_id: SteamId, result: Result<bool, String> },
@@ -652,6 +716,8 @@ pub enum Event {
     /// Your achievement progress: (game, unlocked, total).
     AchievementProgress(Vec<(AppId, u32, u32)>),
     Achievements { app_id: AppId, result: Result<Vec<model::Achievement>, String> },
+    /// Your friends and a game (see [`friends_play::groups`]).
+    FriendsPlay { app_id: AppId, result: Result<model::FriendsPlay, String> },
     /// Result of [`Command::ActivateKey`]: `Ok(items)` or `Err(reason)`.
     KeyActivated(Result<Vec<String>, String>),
     Download(model::DownloadStatus),

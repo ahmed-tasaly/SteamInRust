@@ -21,15 +21,27 @@ pub struct Prefs {
     #[serde(rename = "theme", skip_serializing)]
     legacy_theme: ui::themes::LegacyTheme,
     pub zoom: f32,
+    /// How fast pages scroll with the mouse wheel or trackpad (1.0 = normal).
+    #[serde(default = "normal_scroll")]
+    pub scroll_speed: f32,
     pub disabled: Vec<String>,
     pub ext_data: HashMap<String, String>,
     pub page: String,
     pub overlay_enabled: bool,
+    /// The shortcut that opens the in-game overlay (`"shift+Tab"`, as
+    /// `global_hotkey` writes it).
+    pub overlay_hotkey: String,
+    /// The key that takes a screenshot in a game (`"F12"`, as `global_hotkey`
+    /// writes it).
+    pub screenshot_hotkey: String,
     /// Account to sign in automatically at startup (cleared on log out).
     pub auto_login: Option<String>,
     /// Interface language code; `None` follows the system.
     pub language: Option<String>,
     pub close_to_tray: bool,
+    /// Close the official Steam client we started for a game once it's over.
+    #[serde(default = "yes")]
+    pub close_steam: bool,
     /// Show the account picker at startup instead of signing in automatically.
     pub ask_account: bool,
     #[serde(default = "yes")]
@@ -40,6 +52,10 @@ pub struct Prefs {
     pub toast_messages: bool,
     #[serde(default = "yes")]
     pub toast_notifications: bool,
+    #[serde(default)]
+    pub toast_friend_online: bool,
+    #[serde(default)]
+    pub toast_friend_game: bool,
     /// Offline mode was on at exit: start offline again, like Steam.
     pub wants_offline: bool,
     /// Start in offline mode by itself when Steam can't be reached.
@@ -59,6 +75,19 @@ pub struct Prefs {
     pub bigpicture_repeat: u8,
     /// Controller: how little the stick needs to move (0 low, 1 normal, 2 high).
     pub bigpicture_stick: u8,
+    /// Big Picture's screensaver: 0 off, 1 the bouncing logo, 2 a slideshow.
+    pub bigpicture_saver: u8,
+    /// Minutes without input before it starts.
+    pub bigpicture_saver_minutes: u8,
+    /// The logo that bounces.
+    pub bigpicture_saver_logo: ui::brand::Logo,
+    /// Your own pictures bounce instead of the logo, and their files.
+    pub bigpicture_saver_own: bool,
+    /// Also over a game in front that gets no input (Windows).
+    pub bigpicture_saver_games: bool,
+    /// Mute the game while it shows over it.
+    pub bigpicture_saver_mute: bool,
+    pub bigpicture_saver_pictures: Vec<std::path::PathBuf>,
     /// Which version of the logo the taskbar button and tray icon show.
     pub tray_icon: ui::brand::Logo,
     /// macOS: SteamInRust has a Dock icon (off: the menu bar only).
@@ -66,8 +95,16 @@ pub struct Prefs {
     /// The one-time "try the new look" question has been answered (or
     /// wasn't needed: a new install starts on the new look).
     pub new_look_offered: bool,
+    /// The look before the current theme was picked, to go back to it from
+    /// Settings → Appearance.
+    pub previous_skin: Option<ui::ThemeChoice>,
+    /// Moved to the Steam-like look once (see [`Prefs::start_client_look`]).
+    pub client_look_started: bool,
     /// The in-game FPS counter's corner (or off).
     pub fps_corner: crate::builtin::settings::FpsCorner,
+    /// Hide bell notifications at or before this Unix timestamp ("Clear all").
+    #[serde(default)]
+    pub cleared_notifications_at: u64,
 }
 
 /// `--offscreen`: keep the window far off the screen (previews and
@@ -113,6 +150,27 @@ impl Prefs {
         self.theme = ui::themes::resolve(&self.skin);
     }
 
+    /// The first start with the Steam-like look: switch to it once, and
+    /// remember the look there was, with the user's own colors, so one click
+    /// in Settings → Appearance brings it back. Never again after that.
+    pub fn start_client_look(&mut self) {
+        if std::mem::replace(&mut self.client_look_started, true) {
+            return;
+        }
+        self.new_look_offered = true;
+        self.pick_skin(ui::ThemeChoice { id: ui::themes::CLIENT_ID.into(), ..Default::default() });
+    }
+
+    /// Use a look. Going to another theme remembers the one before.
+    pub fn pick_skin(&mut self, skin: ui::ThemeChoice) {
+        if skin.id != self.skin.id {
+            self.previous_skin = Some(std::mem::replace(&mut self.skin, skin));
+        } else {
+            self.skin = skin;
+        }
+        self.theme = ui::themes::resolve(&self.skin);
+    }
+
     /// Whether to ask "try the new look?": not asked yet, and on an older theme.
     pub fn wants_new_look_offer(&self) -> bool {
         !self.new_look_offered && self.skin.id != ui::themes::DEFAULT_ID
@@ -123,6 +181,10 @@ fn yes() -> bool {
     true
 }
 
+fn normal_scroll() -> f32 {
+    1.0
+}
+
 impl Default for Prefs {
     fn default() -> Self {
         Self {
@@ -131,18 +193,24 @@ impl Default for Prefs {
             skin: ui::ThemeChoice::default(),
             legacy_theme: Default::default(),
             zoom: 1.0,
+            scroll_speed: 1.0,
             disabled: Vec::new(),
             ext_data: HashMap::new(),
             page: "library".into(),
             overlay_enabled: true,
+            overlay_hotkey: crate::overlay::DEFAULT_HOTKEY.into(),
+            screenshot_hotkey: crate::overlay::DEFAULT_SCREENSHOT_KEY.into(),
             auto_login: None,
             language: None,
             close_to_tray: true,
+            close_steam: true,
             ask_account: false,
             auto_updates: true,
             cloud: true,
             toast_messages: true,
             toast_notifications: true,
+            toast_friend_online: false,
+            toast_friend_game: false,
             wants_offline: false,
             auto_offline: false,
             favorite_friends: Vec::new(),
@@ -152,10 +220,20 @@ impl Default for Prefs {
             bigpicture_swap_ab: false,
             bigpicture_repeat: 1,
             bigpicture_stick: 1,
+            bigpicture_saver: 1,
+            bigpicture_saver_minutes: 5,
+            bigpicture_saver_logo: ui::brand::Logo::CutoutWhite,
+            bigpicture_saver_own: false,
+            bigpicture_saver_games: true,
+            bigpicture_saver_mute: true,
+            bigpicture_saver_pictures: Vec::new(),
             tray_icon: ui::brand::Logo::default(),
             show_in_dock: true,
             new_look_offered: false,
+            previous_skin: None,
+            client_look_started: false,
             fps_corner: Default::default(),
+            cleared_notifications_at: 0,
         }
     }
 }
@@ -167,10 +245,22 @@ pub struct Activate {
     pub result: Option<Result<Vec<String>, String>>,
 }
 
+#[derive(Clone)]
 pub struct Toast {
     pub title: String,
     pub body: String,
     pub until: f64,
+    /// Optional avatar URL (e.g. for Steam-style friend activity pop-ups).
+    pub avatar: Option<String>,
+    /// When set, the toast shows a "Report issue" button that opens the
+    /// diagnostic preview modal for this error.
+    pub report_error: Option<String>,
+}
+
+pub struct ReportDialog {
+    pub error: String,
+    pub note: String,
+    pub logs: String,
 }
 
 pub struct SteamApp {
@@ -184,6 +274,7 @@ pub struct SteamApp {
     pub saved: Vec<SavedAccount>,
     pub login: crate::login::LoginForm,
     pub toasts: Vec<Toast>,
+    pub report_dialog: Option<ReportDialog>,
     pub friend_filter: String,
     /// `--friends=<what>`: what to open in the friends window once signed in.
     pub pending_friends: Option<String>,
@@ -209,6 +300,8 @@ pub struct SteamApp {
     cart_count: Option<usize>,
     /// "A download is in progress, exit anyway?" is showing.
     confirm_exit: bool,
+    /// Exiting once the running game has closed, and since when.
+    exit_after_game: Option<std::time::Instant>,
     window_mode: Option<WindowMode>,
     pub tray: crate::tray::Tray,
     flags: crate::builtin::settings::SharedFlags,
@@ -239,6 +332,8 @@ pub struct SteamApp {
     look_pending: Option<(String, f64)>,
     /// `--new-look-prompt`: show the "try the new look" question (previews).
     pub force_new_look_prompt: bool,
+    /// Middle-click autoscroll anchor position (and last pointer pos).
+    autoscroll: Option<(egui::Pos2, egui::Pos2)>,
     applied_zoom: f32,
     /// Sharp window icons for the display's scaling (Windows).
     window_icon: crate::window_icon::WindowIcon,
@@ -261,6 +356,7 @@ impl SteamApp {
     pub fn new(cc: &eframe::CreationContext<'_>, link: Option<String>) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         ui::install_fonts(&cc.egui_ctx);
+        cc.egui_ctx.add_plugin(OtherWindowsScrollSpeed);
         // `--embed-windows` (with `--offscreen`): other windows (a game's
         // Properties…) draw inside the main one, so a preview can capture them.
         if offscreen() && std::env::args().any(|a| a == "--embed-windows") {
@@ -271,6 +367,7 @@ impl SteamApp {
         ui::themes::set_user_dir(client::store::config_dir().join("themes"));
         // Settings from before theme packages: the matching package.
         prefs.settle_theme();
+        prefs.start_client_look();
         // `--lang=en` / `--lang=ru` overrides the saved choice (screenshots, testing).
         let lang_flag = std::env::args().find_map(|a| a.strip_prefix("--lang=").map(String::from));
         // The language picked in setup counts until one is chosen in the app.
@@ -313,14 +410,22 @@ impl SteamApp {
 
         let flags = std::sync::Arc::new(std::sync::Mutex::new(crate::builtin::settings::AppFlags {
             close_to_tray: prefs.close_to_tray,
+            close_steam: prefs.close_steam,
             ask_account: prefs.ask_account,
             auto_updates: prefs.auto_updates,
             cloud: prefs.cloud,
             toast_messages: prefs.toast_messages,
             toast_notifications: prefs.toast_notifications,
+            toast_friend_online: prefs.toast_friend_online,
+            toast_friend_game: prefs.toast_friend_game,
             tray_icon: prefs.tray_icon,
             show_in_dock: prefs.show_in_dock,
+            start_big_picture: prefs.bigpicture_start,
+            scroll_speed: prefs.scroll_speed,
             fps_corner: prefs.fps_corner,
+            overlay_hotkey: prefs.overlay_hotkey.clone(),
+            screenshot_hotkey: prefs.screenshot_hotkey.clone(),
+            previous_skin: prefs.previous_skin.clone(),
         }));
         crate::dock::set_hidden(!prefs.show_in_dock);
         let mut registry = crate::builtin::registry(rt.handle().clone(), cc.egui_ctx.clone(), flags.clone());
@@ -373,6 +478,7 @@ impl SteamApp {
             saved,
             login: Default::default(),
             toasts: Vec::new(),
+            report_dialog: None,
             friend_filter: String::new(),
             pending_friends: None,
             friend_dialog: None,
@@ -389,6 +495,7 @@ impl SteamApp {
             exiting: false,
             cart_count: None,
             confirm_exit: false,
+            exit_after_game: None,
             window_mode: None,
             tray: crate::tray::Tray::new(&cc.egui_ctx, tray_icon),
             flags,
@@ -407,6 +514,7 @@ impl SteamApp {
             saved_look: None,
             look_pending: None,
             force_new_look_prompt: std::env::args().any(|a| a == "--new-look-prompt"),
+            autoscroll: None,
             applied_zoom: 0.0,
             window_icon: Default::default(),
             icons_refreshed: false,
@@ -417,6 +525,9 @@ impl SteamApp {
             unfullscreen_asked: f64::MIN,
             taskbar: Default::default(),
         };
+        // The overlay's shortcut from the saved settings (the game's
+        // steamclient gets it with every launch).
+        app.apply_hotkeys();
         // `--page=inventory --arg=listings`: open a page at startup (handy with --demo).
         let flag = |name: &str| std::env::args().find_map(|a| a.strip_prefix(&format!("--{name}=")).map(String::from));
         if let Some(page) = flag("page") {
@@ -464,11 +575,38 @@ impl SteamApp {
             }
             app.overlay.open = true;
         }
+        if !demo {
+            if let Some(crash) = crate::diagnostics::take_last_crash() {
+                app.toasts.push(Toast {
+                    title: i18n::t!("SteamInRust closed unexpectedly").into(),
+                    body: i18n::t!("Send a bug report with the scrubbed crash log?").into(),
+                    until: 60.0,
+                    avatar: None,
+                    report_error: Some(crash),
+                });
+            }
+        }
         app
     }
 
     pub fn toast(&mut self, now: f64, title: impl Into<String>, body: impl Into<String>) {
-        self.toasts.push(Toast { title: title.into(), body: body.into(), until: now + 5.0 });
+        self.toasts.push(Toast { title: title.into(), body: body.into(), until: now + 5.0, avatar: None, report_error: None });
+    }
+
+    pub fn toast_friend(&mut self, now: f64, title: impl Into<String>, body: impl Into<String>, avatar: Option<String>) {
+        self.toasts.push(Toast { title: title.into(), body: body.into(), until: now + 5.0, avatar, report_error: None });
+    }
+
+    pub fn toast_error(&mut self, now: f64, title: impl Into<String>, body: impl Into<String>, raw_error: String) {
+        self.toasts.push(Toast { title: title.into(), body: body.into(), until: now + 10.0, avatar: None, report_error: Some(raw_error) });
+    }
+
+    pub fn open_report(&mut self, error: String) {
+        self.report_dialog = Some(ReportDialog {
+            error,
+            note: String::new(),
+            logs: crate::diagnostics::recent_logs(),
+        });
     }
 
     fn drain_events(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
@@ -489,9 +627,25 @@ impl SteamApp {
                 }
             }
             crate::offline_ui::on_event(self, &e, now);
-            // What friends start doing, for the friends window's Activity tab.
+            // What friends start doing, for the friends window's Activity tab
+            // and optional Steam-style lower-right pop-up notifications (#265).
             if let Event::Personas(list) = &e {
-                self.friends_window.note_personas(&self.state, list);
+                let transitions = self.friends_window.note_personas(&self.state, list);
+                for (friend_id, what) in transitions {
+                    use crate::friends_window::Did;
+                    let p = list.iter().find(|x| x.steam_id == friend_id);
+                    let name = p.map(|x| x.display_name()).unwrap_or_else(|| self.state.persona(friend_id).display_name());
+                    let avatar = p.and_then(|x| x.avatar_hash.as_deref()).map(|h| model::art::avatar(Some(h)));
+                    match what {
+                        Did::CameOnline if self.prefs.toast_friend_online => {
+                            self.toast_friend(now, name, i18n::t!("is now online"), avatar);
+                        }
+                        Did::Playing(game) if self.prefs.toast_friend_game => {
+                            self.toast_friend(now, name, i18n::t!("is playing {game}", game = game), avatar);
+                        }
+                        _ => {}
+                    }
+                }
             }
             self.state.apply(&e);
             match &e {
@@ -506,6 +660,13 @@ impl SteamApp {
                         self.prefs.auto_login = None;
                     }
                     self.saved = client::store::load();
+                    if let Some(target) = self.login.pending_switch.take() {
+                        if self.saved.iter().any(|s| s.account_name == target) {
+                            self.login.adding = false;
+                            self.login.signing_in = Some(target.clone());
+                            self.client.send(Command::LoginSaved { account: target });
+                        }
+                    }
                 }
                 // Store actions that failed (they used to be silent).
                 Event::StoreError(e) => self.toast(now, i18n::tr_dyn(e), ""),
@@ -567,16 +728,13 @@ impl SteamApp {
                 Event::Error(msg) => {
                     match self.launch_popup.as_mut().filter(|p| matches!(p.stage, crate::launch_popup::Stage::Launching)) {
                         Some(p) => p.stage = crate::launch_popup::Stage::Failed(msg.clone()),
-                        None => self.toast(now, i18n::t!("Something went wrong"), i18n::tr_dyn(msg)),
+                        None => self.toast_error(now, i18n::t!("Something went wrong"), i18n::tr_dyn(msg), msg.clone()),
                     }
                 }
                 Event::KeyActivated(r) => {
                     if let Some(a) = &mut self.activate {
                         a.busy = false;
                         a.result = Some(r.clone());
-                    }
-                    if r.is_ok() {
-                        self.client.send(Command::SetPersonaState(self.state.me().map(|m| m.state).unwrap_or(model::PersonaState::Online)));
                     }
                 }
                 _ => {}
@@ -696,8 +854,7 @@ impl SteamApp {
                     // A built-in theme with the user's changes: remember the
                     // choice (the small radius follows the large one).
                     if ui::themes::find(&t.id).is_some() {
-                        self.prefs.skin = ui::themes::choice_for(&t);
-                        self.prefs.theme = ui::themes::resolve(&self.prefs.skin);
+                        self.prefs.pick_skin(ui::themes::choice_for(&t));
                     } else {
                         self.prefs.theme = t;
                     }
@@ -902,6 +1059,24 @@ impl SteamApp {
                 }
                 TrayCmd::Friends => self.friends_window.raise(),
                 TrayCmd::Status(s) => self.client.send(Command::SetPersonaState(s)),
+                TrayCmd::Play(id) => {
+                    use crate::builtin::library::MainAction;
+                    let ready = crate::bigpicture::screens::with_library(self, actions, |lib, cx| {
+                        let ready = lib.main_action(cx, id) == MainAction::Play;
+                        if ready {
+                            lib.run_main_action(cx, id);
+                        }
+                        ready
+                    });
+                    if ready == Some(true) {
+                        let name = self.local.games.iter().find(|g| g.app_id == id).map(|g| g.name.clone()).unwrap_or_default();
+                        self.launch_popup = Some(crate::launch_popup::LaunchPopup::new(id, name, ctx.input(|i| i.time)));
+                    } else {
+                        // Running, updating…: its page says so, and what to do.
+                        self.show_window(ctx);
+                        actions.push(Action::Navigate { page: "library".into(), arg: Some(id.to_string()) });
+                    }
+                }
                 TrayCmd::Exit => {
                     self.show_window(ctx);
                     self.request_exit(ctx);
@@ -930,7 +1105,7 @@ impl SteamApp {
         }
         if now - self.unfullscreen_asked >= 0.25 {
             self.unfullscreen_asked = now;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            crate::chrome::set_fullscreen(ctx, false);
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
@@ -950,6 +1125,33 @@ impl SteamApp {
         }
     }
 
+    /// Close the running game, then exit (from the overlay). Its changed saves
+    /// go up to Steam Cloud after it closes, so that's waited for too.
+    pub fn exit_with_game(&mut self) {
+        if let Some(app_id) = self.state.playing {
+            self.client.send(Command::StopGame { app_id });
+        }
+        self.exit_after_game = Some(std::time::Instant::now());
+    }
+
+    fn finish_exit_with_game(&mut self, ctx: &egui::Context) {
+        let Some(since) = self.exit_after_game else { return };
+        let playing = self.state.playing.is_some();
+        if playing && since.elapsed().as_secs() >= 30 {
+            tracing::warn!("the game didn't close, so SteamInRust stays open");
+            self.exit_after_game = None;
+        } else if playing || !self.state.cloud_syncing.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        } else {
+            self.exit_after_game = None;
+            if self.downloading() {
+                // It asks first, in the main window.
+                self.show_window(ctx);
+            }
+            self.request_exit(ctx);
+        }
+    }
+
     fn exit_dialog(&mut self, ctx: &egui::Context) {
         if !self.confirm_exit {
             return;
@@ -965,17 +1167,18 @@ impl SteamApp {
             .and_then(|id| self.state.app_name(id).map(String::from))
             .unwrap_or_default();
         let (mut exit, mut tray, mut cancel) = (false, false, false);
-        egui::Modal::new(egui::Id::unique("confirm-exit")).show(ctx, |ui| {
-            ui.set_width(420.0);
-            ui.label(ui::widgets::text_bold(i18n::tr("A download is in progress"), 18.0, t.text));
+        crate::client_look::modal(&t, egui::Id::unique("confirm-exit")).show(ctx, |ui| {
+            // The client's buttons are one row at the right: room for all three.
+            ui.set_width(if ui::widgets::client_menus(&t) { t.px(560.0) } else { 420.0 });
+            crate::client_look::title(ui, &t, ui::widgets::text_bold(i18n::tr("A download is in progress"), 18.0, t.text));
             ui.add_space(6.0);
             let body = i18n::trf("{game} is still downloading. If you exit, it continues the next time you open SteamInRust.", &[("game", name.clone())]);
             ui.add(egui::Label::new(ui::widgets::text(body, 13.5, t.text_dim)).wrap());
             ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                exit = ui::widgets::button(ui, &t, Some(ui::icons::POWER), i18n::tr("Exit anyway"), ui::widgets::Kind::Danger, ui::widgets::Size::Md).clicked();
-                tray = ui::widgets::button(ui, &t, None, i18n::tr("Keep downloading in the tray"), ui::widgets::Kind::Secondary, ui::widgets::Size::Md).clicked();
-                cancel = ui::widgets::button(ui, &t, None, i18n::tr("Cancel"), ui::widgets::Kind::Ghost, ui::widgets::Size::Md).clicked();
+            crate::client_look::button_row(ui, &t, |ui| {
+                exit = crate::client_look::action(ui, &t, Some(ui::icons::POWER), i18n::tr("Exit anyway"), ui::widgets::Kind::Danger, ui::widgets::Size::Md).clicked();
+                tray = crate::client_look::action(ui, &t, None, i18n::tr("Keep downloading in the tray"), ui::widgets::Kind::Secondary, ui::widgets::Size::Md).clicked();
+                cancel = crate::client_look::action(ui, &t, None, i18n::tr("Cancel"), ui::widgets::Kind::Ghost, ui::widgets::Size::Md).clicked();
             });
         });
         if exit {
@@ -1215,6 +1418,14 @@ impl SteamApp {
     pub(crate) fn shared_flags(&self) -> crate::builtin::settings::SharedFlags {
         self.flags.clone()
     }
+
+    /// Give the overlay (and the next game's steamclient) the shortcut and the
+    /// screenshot key.
+    fn apply_hotkeys(&mut self) {
+        self.overlay.set_hotkey(&self.prefs.overlay_hotkey);
+        client::ingame::set_hotkey(&self.prefs.overlay_hotkey);
+        client::ingame::set_screenshot_hotkey(&self.prefs.screenshot_hotkey);
+    }
 }
 
 impl eframe::App for SteamApp {
@@ -1235,13 +1446,18 @@ impl eframe::App for SteamApp {
             return;
         }
         self.preview_input(ctx, raw_input);
+        let speed = self.prefs.scroll_speed.clamp(0.5, 3.0);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique(OtherWindowsScrollSpeed::ID), speed));
+        scale_wheel(raw_input, speed);
+        self.autoscroll_input(raw_input);
         self.bigpicture.feed_wheel(raw_input);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.save_look_now(&ui.ctx().clone(), frame);
         let ctx = ui.ctx().clone();
-        repaint_report(&ctx);
+        repaint_report(&ctx, frame.info().cpu_usage);
+        self.draw_autoscroll(&ctx);
         // The running download (not a file check) on the taskbar / Dock.
         let shown = self.state.downloads.values().find(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed) && !d.verifying()).map(|d| (d.fraction(), d.paused));
         self.taskbar.show(frame, shown);
@@ -1256,6 +1472,8 @@ impl eframe::App for SteamApp {
         self.window_icon.show(frame, self.prefs.tray_icon);
         // #154: with the Windows title bar chosen, the other windows too.
         crate::chrome::fix_frameless_windows();
+        // #245: avoid winit 0.30.13 runaway resize on mixed-DPI drags (Windows 11).
+        crate::chrome::fix_mixed_dpi_drag();
         crate::image_cache::trim_decoded(&ctx);
         crate::texture_cache::tick(&ctx);
         crate::builtin::profile::drop_hidden_videos();
@@ -1269,7 +1487,7 @@ impl eframe::App for SteamApp {
         // like the redesign, shrinks itself to a comfortable size).
         let zoom = self.prefs.zoom * self.prefs.theme.layout.scale.clamp(0.5, 2.0);
         if self.applied_zoom != zoom {
-            ctx.set_zoom_factor(zoom);
+            set_zoom(&ctx, zoom);
             self.applied_zoom = zoom;
         }
         // Update checks (not in demo/preview runs).
@@ -1279,13 +1497,28 @@ impl eframe::App for SteamApp {
 
         let mut actions = Vec::new();
         {
-            let f = *self.flags.lock().unwrap();
+            let f = {
+                let mut flags = self.flags.lock().unwrap();
+                flags.previous_skin.clone_from(&self.prefs.previous_skin);
+                flags.clone()
+            };
             self.prefs.close_to_tray = f.close_to_tray;
+            self.prefs.close_steam = f.close_steam;
+            client::set_close_steam(f.close_steam);
             self.prefs.ask_account = f.ask_account;
+            self.prefs.bigpicture_start = f.start_big_picture;
+            self.prefs.scroll_speed = f.scroll_speed.clamp(0.5, 3.0);
             self.prefs.auto_updates = f.auto_updates;
             self.prefs.toast_messages = f.toast_messages;
             self.prefs.toast_notifications = f.toast_notifications;
+            self.prefs.toast_friend_online = f.toast_friend_online;
+            self.prefs.toast_friend_game = f.toast_friend_game;
             self.prefs.fps_corner = f.fps_corner;
+            if self.prefs.overlay_hotkey != f.overlay_hotkey || self.prefs.screenshot_hotkey != f.screenshot_hotkey {
+                self.prefs.overlay_hotkey = f.overlay_hotkey.clone();
+                self.prefs.screenshot_hotkey = f.screenshot_hotkey.clone();
+                self.apply_hotkeys();
+            }
             if self.prefs.tray_icon != f.tray_icon {
                 self.prefs.tray_icon = f.tray_icon;
                 self.tray.set_icon(f.tray_icon);
@@ -1305,6 +1538,8 @@ impl eframe::App for SteamApp {
         self.handle_tray(&ctx, &mut actions);
         self.handle_links(&ctx, &mut actions);
         self.keep_launch_question_visible(&ctx);
+
+        self.finish_exit_with_game(&ctx);
 
         // Closing the window hides it in the tray (like Steam) unless "Exit" was chosen.
         let signed_in_now = self.state.phase == Phase::LoggedIn;
@@ -1415,6 +1650,7 @@ impl eframe::App for SteamApp {
 
         self.apply_actions(&ctx, actions);
         crate::shell::toasts(self, &ctx);
+        crate::shell::report_dialog(self, &ctx);
         if !(signed_in && self.bigpicture.active) {
             if signed_in {
                 crate::chrome::resize_handles(&ctx);
@@ -1445,7 +1681,7 @@ impl SteamApp {
     /// What the user picked about the app's look: the theme, their accent
     /// colors and roundness, and the interface size.
     fn look_key(&self) -> String {
-        format!("{:?}|{}|{}", self.prefs.skin, self.prefs.zoom, self.prefs.new_look_offered)
+        format!("{:?}|{:?}|{}|{}", self.prefs.skin, self.prefs.previous_skin, self.prefs.zoom, self.prefs.new_look_offered)
     }
 
     /// Save the settings right away once a change to the look settles
@@ -1491,6 +1727,177 @@ enum WindowMode {
     Main,
 }
 
+/// How far a notch of the mouse wheel scrolls, in pixels at 100 % display
+/// scaling: as far as in the Steam client, which is Chromium (egui: 40 points).
+pub const WHEEL_NOTCH: f32 = if cfg!(target_os = "macos") { 40.0 } else { 100.0 };
+
+/// Draw everything `zoom` times as large. The wheel's way stays the same.
+fn set_zoom(ctx: &egui::Context, zoom: f32) {
+    ctx.set_zoom_factor(zoom);
+    ctx.options_mut(|o| o.input_options.line_scroll_speed = WHEEL_NOTCH / zoom);
+}
+
+impl SteamApp {
+    /// Middle-click autoscroll across scrollable pages (#297).
+    fn autoscroll_input(&mut self, raw_input: &mut egui::RawInput) {
+        let mut cancel = false;
+        let mut toggled = false;
+        for ev in &raw_input.events {
+            match *ev {
+                egui::Event::PointerMoved(pos) => {
+                    if let Some((_, cur)) = &mut self.autoscroll {
+                        *cur = pos;
+                    }
+                }
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Middle, pressed: true, .. } => {
+                    if self.autoscroll.is_some() {
+                        cancel = true;
+                    } else {
+                        self.autoscroll = Some((pos, pos));
+                    }
+                    toggled = true;
+                }
+                egui::Event::PointerButton { pressed: true, .. } if !toggled && self.autoscroll.is_some() => {
+                    cancel = true;
+                }
+                egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } if self.autoscroll.is_some() => {
+                    cancel = true;
+                }
+                _ => {}
+            }
+        }
+        if cancel {
+            self.autoscroll = None;
+            return;
+        }
+        if let Some((anchor, cur)) = self.autoscroll {
+            let delta = cur - anchor;
+            let dead = 14.0;
+            let axis = |d: f32| {
+                if d.abs() <= dead { 0.0 } else { -(d - d.signum() * dead) * 0.22 }
+            };
+            let (dx, dy) = (axis(delta.x), axis(delta.y));
+            if dx != 0.0 || dy != 0.0 {
+                raw_input.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(dx, dy),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Trackpad,
+                });
+            }
+        }
+    }
+
+    fn draw_autoscroll(&self, ctx: &egui::Context) {
+        let Some((anchor, _)) = self.autoscroll else { return };
+        let t = &self.prefs.theme;
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("autoscroll-indicator")));
+        painter.circle_filled(anchor, 15.0, t.raised);
+        painter.circle_stroke(anchor, 15.0, egui::Stroke::new(1.5, t.accent));
+        painter.circle_filled(anchor, 3.0, t.accent);
+        painter.text(anchor + egui::vec2(0.0, -9.0), egui::Align2::CENTER_CENTER, ui::icons::CARET_UP, ui::widgets::font(9.0), t.text_dim);
+        painter.text(anchor + egui::vec2(0.0, 9.0), egui::Align2::CENTER_CENTER, ui::icons::CARET_DOWN, ui::widgets::font(9.0), t.text_dim);
+        ctx.request_repaint();
+    }
+}
+
+fn scale_wheel(raw_input: &mut egui::RawInput, speed: f32) {
+    if (speed - 1.0).abs() <= f32::EPSILON {
+        return;
+    }
+    for event in &mut raw_input.events {
+        if let egui::Event::MouseWheel { delta, modifiers, .. } = event {
+            // Ctrl/Cmd + wheel zooms; leave its speed alone.
+            if !modifiers.command && !modifiers.ctrl {
+                delta.x *= speed;
+                delta.y *= speed;
+            }
+        }
+    }
+}
+
+/// eframe skips `raw_input_hook` for immediate viewports; egui's plugins
+/// see every viewport's input.
+struct OtherWindowsScrollSpeed;
+
+impl OtherWindowsScrollSpeed {
+    const ID: &str = "scroll_speed";
+}
+
+impl egui::Plugin for OtherWindowsScrollSpeed {
+    fn debug_name(&self) -> &'static str {
+        Self::ID
+    }
+
+    fn input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if input.viewport_id != egui::ViewportId::ROOT {
+            let speed = ctx.data(|d| d.get_temp(egui::Id::unique(Self::ID))).unwrap_or(1.0);
+            scale_wheel(input, speed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod scroll_speed_tests {
+    use super::OtherWindowsScrollSpeed;
+    use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, Plugin, RawInput, TouchPhase, ViewportId, vec2};
+
+    fn wheel(viewport_id: ViewportId, modifiers: Modifiers) -> RawInput {
+        RawInput {
+            viewport_id,
+            events: vec![Event::MouseWheel { unit: MouseWheelUnit::Line, delta: vec2(0.0, 1.0), phase: TouchPhase::Move, source: MouseWheelSource::Unknown, modifiers }],
+            ..Default::default()
+        }
+    }
+
+    fn dy(input: &RawInput) -> f32 {
+        match input.events[0] {
+            Event::MouseWheel { delta, .. } => delta.y,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn a_notch_scrolls_as_far_at_any_zoom() {
+        for zoom in [0.85, 1.0, 1.5] {
+            let ctx = egui::Context::default();
+            super::set_zoom(&ctx, zoom);
+            let mut pixels = 0.0;
+            for frame in 0..60 {
+                let mut input = if frame == 1 { wheel(ViewportId::ROOT, Modifiers::NONE) } else { RawInput::default() };
+                input.time = Some(f64::from(frame) / 60.0);
+                ctx.run_ui(input, |ui| pixels += ui.input(|i| i.smooth_scroll_delta().y) * zoom).drop_without_applying_deltas();
+            }
+            assert!((pixels - super::WHEEL_NOTCH).abs() < 0.5, "{pixels} pixels at zoom {zoom}");
+        }
+    }
+
+    /// One wheel notch in `viewport_id` with the speed set to 2.5x.
+    fn scrolled(viewport_id: ViewportId, modifiers: Modifiers) -> f32 {
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique(OtherWindowsScrollSpeed::ID), 2.5_f32));
+        let mut input = wheel(viewport_id, modifiers);
+        OtherWindowsScrollSpeed.input_hook(&ctx, &mut input);
+        dy(&input)
+    }
+
+    #[test]
+    fn friends_window_scrolls_at_the_set_speed() {
+        assert_eq!(scrolled(ViewportId::from_hash_of("friends-window"), Modifiers::NONE), 2.5);
+    }
+
+    #[test]
+    fn ctrl_wheel_zoom_keeps_its_own_speed() {
+        assert_eq!(scrolled(ViewportId::from_hash_of("friends-window"), Modifiers::CTRL), 1.0);
+    }
+
+    #[test]
+    fn main_window_is_left_to_raw_input_hook() {
+        assert_eq!(scrolled(ViewportId::ROOT, Modifiers::NONE), 1.0);
+    }
+}
+
 #[cfg(test)]
 mod prefs_tests {
     use super::Prefs;
@@ -1534,13 +1941,12 @@ mod prefs_tests {
         let old = prefs.legacy_theme.clone();
         assert!(old.is_set(), "the old theme is read");
         let choice = old.to_choice();
-        assert_eq!(choice.id, "aurora");
+        assert_eq!(choice.id, ui::themes::DEFAULT_ID);
         assert_eq!(choice.accent, Some(Color32::from_rgb(200, 10, 10)));
-        // At startup: the look they had, and the new one is offered once.
+        // At startup: falls back to the default theme keeping custom accent.
         prefs.settle_theme();
-        assert_eq!(prefs.theme.id, "aurora");
+        assert_eq!(prefs.theme.id, ui::themes::DEFAULT_ID);
         assert_eq!(prefs.theme.accent, Color32::from_rgb(200, 10, 10));
-        assert!(prefs.wants_new_look_offer());
         // New users get the default theme, and aren't asked.
         let mut fresh = Prefs::default();
         fresh.settle_theme();
@@ -1552,7 +1958,22 @@ mod prefs_tests {
         let mut answered: Prefs = ron::from_str(&ron::ser::to_string(&answered).unwrap()).unwrap();
         answered.settle_theme();
         assert!(!answered.wants_new_look_offer());
-        assert_eq!(answered.theme.id, "aurora");
+        assert_eq!(answered.theme.id, ui::themes::DEFAULT_ID);
+        // The Steam-like look starts once and remembers what was there.
+        let mut moved: Prefs = ron::from_str(&text).unwrap();
+        moved.settle_theme();
+        moved.start_client_look();
+        assert_eq!(moved.theme.id, ui::themes::CLIENT_ID);
+        assert_eq!(moved.previous_skin.as_ref(), Some(&choice), "the old look with its own colors");
+        assert!(!moved.wants_new_look_offer());
+        // Going back brings all of it, also after a restart, and it stays.
+        let mut moved: Prefs = ron::from_str(&ron::ser::to_string(&moved).unwrap()).unwrap();
+        moved.settle_theme();
+        moved.pick_skin(moved.previous_skin.clone().unwrap());
+        moved.start_client_look();
+        assert_eq!(moved.skin, choice);
+        assert_eq!(moved.theme.accent, Color32::from_rgb(200, 10, 10));
+        assert_eq!(moved.previous_skin.as_ref().map(|p| p.id.as_str()), Some(ui::themes::CLIENT_ID));
         // A saved choice comes back as it was.
         let back: Prefs = ron::from_str(&ron::ser::to_string(&prefs).unwrap()).unwrap();
         assert_eq!(back.skin, prefs.skin);
@@ -1564,19 +1985,22 @@ mod prefs_tests {
 }
 
 /// `STEAMINRUST_REPAINT_LOG=1`: every 5 s, log how many frames the main
-/// window drew and what asked for them (file:line), to find what keeps an
-/// idle window busy.
-fn repaint_report(ctx: &egui::Context) {
+/// window drew, how long each took to make (`cost`: seconds of the frame
+/// before, without the wait for the screen), how many showed a picture still
+/// on its way, and what asked for them (file:line), to find what keeps an
+/// idle window busy or a page slow.
+fn repaint_report(ctx: &egui::Context, cost: Option<f32>) {
     use std::sync::Mutex;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("STEAMINRUST_REPAINT_LOG").is_some()) {
         return;
     }
-    type Stats = (std::time::Instant, u32, HashMap<String, u32>);
+    type Stats = (std::time::Instant, Vec<f32>, u32, HashMap<String, u32>);
     static STATS: Mutex<Option<Stats>> = Mutex::new(None);
     let mut g = STATS.lock().unwrap();
-    let (since, frames, causes) = g.get_or_insert_with(|| (std::time::Instant::now(), 0, HashMap::new()));
-    *frames += 1;
+    let (since, frames, pending, causes) = g.get_or_insert_with(|| (std::time::Instant::now(), Vec::new(), 0, HashMap::new()));
+    frames.push(cost.unwrap_or(0.0) * 1000.0);
+    *pending += u32::from(ui::widgets::pictures_pending(ctx));
     for c in ctx.repaint_causes() {
         *causes.entry(format!("{}:{} {}", c.file, c.line, c.reason)).or_default() += 1;
     }
@@ -1584,8 +2008,11 @@ fn repaint_report(ctx: &egui::Context) {
         let mut top: Vec<_> = causes.drain().collect();
         top.sort_by(|a, b| b.1.cmp(&a.1));
         top.truncate(8);
-        tracing::info!("repaints: {} frames in 5 s; causes: {:?}", frames, top);
+        frames.sort_by(f32::total_cmp);
+        let at = |part: f32| frames[((frames.len() - 1) as f32 * part) as usize];
+        tracing::info!("repaints: {} frames in 5 s, {:.1} ms each (95%: {:.1}, slowest: {:.1}), {pending} with pictures on their way; causes: {:?}", frames.len(), at(0.5), at(0.95), at(1.0), top);
         *since = std::time::Instant::now();
-        *frames = 0;
+        frames.clear();
+        *pending = 0;
     }
 }

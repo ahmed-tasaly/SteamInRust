@@ -333,9 +333,9 @@ fn leave_dialog(hv: &mut HubView, ui: &Ui, t: &Theme, io: &mut Io, g: &hub::Grou
         return;
     }
     let (mut leave, mut cancel) = (false, false);
-    egui::Modal::new(egui::Id::unique(("leave-steam-group", g.id))).show(ui.ctx(), |ui| {
+    crate::client_look::modal(t, egui::Id::unique(("leave-steam-group", g.id))).show(ui.ctx(), |ui| {
         ui.set_width((ui.ctx().content_rect().width() - 64.0).clamp(240.0, 420.0));
-        ui.add(egui::Label::new(w::heading_s(t, t!("Leave {name}?", name = g.name), t.text)).wrap());
+        crate::client_look::title(ui, t, w::heading_s(t, t!("Leave {name}?", name = g.name), t.text));
         let why = if g.join == JoinKind::InviteOnly {
             t!("This group is by invitation only: you'd need a new invite to come back.")
         } else if g.join == JoinKind::Request {
@@ -345,9 +345,9 @@ fn leave_dialog(hv: &mut HubView, ui: &Ui, t: &Theme, io: &mut Io, g: &hub::Grou
         };
         ui.add(egui::Label::new(w::body_s(t, why, t.text_dim)).wrap());
         ui.add_space(t.spacing.md);
-        ui.horizontal(|ui| {
-            leave = w::button(ui, t, Some(icons::SIGN_OUT), t!("Leave group"), w::Kind::Danger, w::Size::Sm).clicked();
-            cancel = w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Sm).clicked();
+        crate::client_look::button_row(ui, t, |ui| {
+            leave = crate::client_look::action(ui, t, Some(icons::SIGN_OUT), t!("Leave group"), w::Kind::Danger, w::Size::Sm).clicked();
+            cancel = crate::client_look::action(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Sm).clicked();
         });
     });
     if leave {

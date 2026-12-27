@@ -9,7 +9,7 @@ use egui::{Align, Layout, Ui, vec2};
 use extensions::Ctx;
 use i18n::t;
 use model::AppId;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use ui::widgets::EditMenu;
 use ui::{Theme, icons, widgets as w};
 
@@ -238,7 +238,8 @@ impl Library {
             app_id: e.app_id,
             name: e.name,
             installed: e.installed.is_some(),
-            played: e.installed.and_then(|g| g.last_played).is_some_and(|t| t > 0) || self.played_ids.contains(&e.app_id),
+            played: e.installed.and_then(|g| g.last_played).is_some_and(|t| t > 0)
+                || self.play_history.get(&e.app_id).is_some_and(|g| g.last_played.is_some_and(|t| t > 0) || g.minutes > 0),
             runs_here: o.is_none_or(client::compat::playable_here),
             categories: o.map(|o| o.categories.as_slice()).unwrap_or_default(),
             tags: o.map(|o| o.tags.as_slice()).unwrap_or_default(),
@@ -252,15 +253,11 @@ impl Library {
         }
     }
 
-    /// Bring the play history and the games of friends named in filters up
-    /// to date, asking Steam for any friend not loaded yet. An empty list is
-    /// what a private profile gives, so it counts as "can't tell".
+    /// Refresh the games of friends named in filters, asking Steam for any
+    /// friend not loaded yet. A private profile returns an empty list,
+    /// so that counts as "can't tell".
     pub(super) fn refresh_dynamic_data(&mut self, ctx: &mut Ctx) {
         let state = ctx.state;
-        self.played_ids = match state.player_games.get(&state.steam_id) {
-            Some(Ok(list)) => list.iter().filter(|g| g.last_played.is_some_and(|t| t > 0) || g.playtime_minutes > 0).map(|g| g.app_id).collect(),
-            _ => HashSet::new(),
-        };
         let wanted: BTreeSet<u32> = self
             .dynamic
             .iter()
@@ -385,9 +382,9 @@ impl Library {
         let width = (screen.width() - 80.0).clamp(360.0, 860.0);
         let list_h = (screen.height() - 330.0).max(160.0);
         let mut done = None;
-        egui::Modal::new(egui::Id::unique("dynamic-collection")).show(ui.ctx(), |ui| {
+        crate::client_look::modal(t, egui::Id::unique("dynamic-collection")).show(ui.ctx(), |ui| {
             ui.set_width(width);
-            ui.label(w::heading_s(t, if ed.id.is_some() { t!("Edit dynamic collection") } else { t!("New dynamic collection") }, t.text));
+            crate::client_look::title(ui, t, w::heading_s(t, if ed.id.is_some() { t!("Edit dynamic collection") } else { t!("New dynamic collection") }, t.text));
             ui.add_space(t.spacing.xs);
             ui.label(w::body_s(t, t!("Steam keeps its games up to date from these filters, here and in the official client."), t.text_dim));
             ui.add_space(t.spacing.md);
@@ -427,13 +424,13 @@ impl Library {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = t.spacing.md;
                 let usable = !ed.name.trim().is_empty() && (ed.locked || !ed.filter.is_empty()) && self.steam_loaded;
-                if ui.add_enabled_ui(usable, |ui| w::button(ui, t, Some(icons::CHECK), t!("Save"), w::Kind::Primary, w::Size::Md)).inner.clicked() {
+                if ui.add_enabled_ui(usable, |ui| crate::client_look::action(ui, t, Some(icons::CHECK), t!("Save"), w::Kind::Primary, w::Size::Md)).inner.clicked() {
                     done = Some(1);
                 }
-                if ed.games.is_some() && ui.add_enabled_ui(!ed.name.trim().is_empty(), |ui| w::button(ui, t, None, t!("Save as a fixed list"), w::Kind::Secondary, w::Size::Md)).inner.on_hover_text(t!("Keep just the games these filters show now")).clicked() {
+                if ed.games.is_some() && ui.add_enabled_ui(!ed.name.trim().is_empty(), |ui| crate::client_look::action(ui, t, None, t!("Save as a fixed list"), w::Kind::Secondary, w::Size::Md)).inner.on_hover_text(t!("Keep just the games these filters show now")).clicked() {
                     done = Some(2);
                 }
-                if w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked() {
+                if crate::client_look::action(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked() {
                     done = Some(0);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

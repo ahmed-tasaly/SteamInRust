@@ -86,14 +86,15 @@ pub fn show(ui: &mut Ui, t: &Theme, rect: Rect, p: &mut Player, poster: &str, ti
         }
         // Like a web player's full screen: a borderless window covering the
         // whole monitor the app is on (taskbar included).
-        let ppp = ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or(1.0);
+        let ppp = ctx.pixels_per_point();
         let area = main.and_then(|r| monitor_at(r.center(), ppp)).or(main);
         let mut builder = egui::ViewportBuilder::default().with_title(title).with_decorations(false).with_resizable(false).with_taskbar(false);
         if let Some(r) = area {
             builder = builder.with_position(r.min).with_inner_size(r.size());
         }
-        // macOS: the system's own full screen (hides the menu bar and Dock).
-        if cfg!(target_os = "macos") {
+        // Use OS fullscreen on both macOS and Windows so high-DPI / 4K displays
+        // cover the entire monitor without leaving the main window visible (#258).
+        if cfg!(target_os = "macos") || cfg!(windows) {
             builder = builder.with_fullscreen(true);
         }
         // The full-screen window is painted during the main window's pass:
@@ -388,7 +389,8 @@ fn controls(ui: &mut Ui, t: &Theme, rect: Rect, p: &mut Player, fullscreen: bool
             }
         }
         if let Some(scroll) = vs.hover_pos().map(|_| ctx.input(|i| i.smooth_scroll_delta.y)).filter(|d| *d != 0.0) {
-            let v = (p.volume() + scroll / 400.0).clamp(0.0, 1.0);
+            // A tenth per notch of the wheel.
+            let v = (p.volume() + scroll / (10.0 * ctx.options(|o| o.input_options.line_scroll_speed))).clamp(0.0, 1.0);
             p.set_volume(v);
             p.set_muted(v <= 0.0);
             save_prefs(&ctx, v, v <= 0.0);

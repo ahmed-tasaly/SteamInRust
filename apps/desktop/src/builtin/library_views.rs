@@ -3,7 +3,7 @@
 //! the game list beside the page, the grid and list views, collections and
 //! a game's page.
 
-use super::{Entry, Filter, Library, MainAction, MenuAct, Setup, Sort, Tab, View, entries, props, setup_state, shortcuts};
+use super::{Entry, Filter, Library, MainAction, MenuAct, Setup, Sort, Tab, View, props, setup_state, shortcuts};
 use super::shortcuts::is_shortcut;
 use egui::{Align, Align2, Layout, Margin, Rect, Sense, Ui, UiBuilder, Vec2, pos2, vec2};
 use extensions::Ctx;
@@ -79,7 +79,7 @@ impl Library {
     }
 
     /// Open a tab of the page bar: its overview, not a game's page.
-    fn open_tab(&mut self, tab: Tab) {
+    pub(super) fn open_tab(&mut self, tab: Tab) {
         self.tab = tab;
         self.selected = None;
     }
@@ -90,28 +90,7 @@ impl Library {
         let n = self.adv.count();
         let tip = if n > 0 { format!("{} ({n})", t!("Filters")) } else { t!("Filters").to_string() };
         let r = w::icon_box(ui, t, icons::FUNNEL, &tip, n > 0 || self.filters_open);
-        // Under the button, over the page (not the game list), inside the window.
-        let screen = ui.ctx().content_rect();
-        let margin = t.spacing.lg;
-        let left = self.page_left.max(screen.left()) + margin;
-        let width = (screen.right() - margin - left).clamp(280.0, 860.0);
-        let x = r.rect.center().x.clamp(left + width / 2.0, (screen.right() - margin - width / 2.0).max(left + width / 2.0));
-        let anchor = Rect::from_min_max(pos2(x - 1.0, r.rect.top()), pos2(x + 1.0, r.rect.bottom()));
-        egui::Popup::from_toggle_button_response(&r)
-            .anchor(egui::PopupAnchor::ParentRect(anchor))
-            .align(egui::RectAlign::BOTTOM)
-            .align_alternatives(&[egui::RectAlign::BOTTOM])
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .width(width)
-            .show(|ui| {
-                ui.set_width(width - t.spacing.md * 2.0);
-                self.adv_panel(ui, t, ctx)
-            });
-        let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&r));
-        if open != self.filters_open {
-            self.filters_open = open;
-            ui.ctx().request_repaint();
-        }
+        self.filters_popup(t, ctx, &r);
         if w::icon_box(ui, t, icons::CLOCK, t!("Recent games"), self.recent).clicked() {
             self.recent = !self.recent;
         }
@@ -136,6 +115,37 @@ impl Library {
                     self.adv.systems.insert(os);
                 }
             }
+        }
+    }
+
+    /// The filters, in a popup under their button `r`.
+    pub(super) fn filters_popup(&mut self, t: &Theme, ctx: &mut Ctx, r: &egui::Response) {
+        // Under the button, over the page (not the game list), inside the window.
+        let screen = r.ctx.content_rect();
+        let margin = t.spacing.lg;
+        let left = self.page_left.max(screen.left()) + margin;
+        let width = (screen.right() - margin - left).clamp(280.0, 860.0);
+        let x = r.rect.center().x.clamp(left + width / 2.0, (screen.right() - margin - width / 2.0).max(left + width / 2.0));
+        let anchor = Rect::from_min_max(pos2(x - 1.0, r.rect.top()), pos2(x + 1.0, r.rect.bottom()));
+        // The client's is a dark panel: the menu fill would swallow the boxes.
+        let client = w::client_menus(t);
+        let pad = if client { t.px(24.0) } else { t.spacing.md };
+        let popup = egui::Popup::from_toggle_button_response(r);
+        let popup = if client { popup.frame(crate::client_look::dialog_frame(t)) } else { popup };
+        popup
+            .anchor(egui::PopupAnchor::ParentRect(anchor))
+            .align(egui::RectAlign::BOTTOM)
+            .align_alternatives(&[egui::RectAlign::BOTTOM])
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .width(width)
+            .show(|ui| {
+                ui.set_width(width - pad * 2.0);
+                self.adv_panel(ui, t, ctx)
+            });
+        let open = egui::Popup::is_id_open(&r.ctx, egui::Popup::default_response_id(r));
+        if open != self.filters_open {
+            self.filters_open = open;
+            r.ctx.request_repaint();
         }
     }
 
@@ -206,10 +216,10 @@ impl Library {
                 }
                 if self.recent {
                     // Grouped by the month last played, newest first (Figma `727:40268`).
-                    items.sort_by_key(|e| std::cmp::Reverse(last_played(state, e).or_else(|| self.shortcut_played(e.app_id))));
+                    items.sort_by_cached_key(|e| std::cmp::Reverse(self.last_played(e)));
                     let mut month = None;
                     for e in &items {
-                        let m = last_played(state, e).or_else(|| self.shortcut_played(e.app_id)).map(month_of);
+                        let m = self.last_played(e).map(month_of);
                         if m != month || (month.is_none() && e.app_id == items[0].app_id) {
                             month = m;
                             ui.add_space(t.spacing.xs);
@@ -218,7 +228,10 @@ impl Library {
                         self.side_row(ui, t, ctx, e, width);
                     }
                 } else {
-                    items.sort_by_key(|e| e.name.to_lowercase());
+                    if self.sort != Sort::Name {
+                        items.sort_by_cached_key(|e| e.name.to_lowercase());
+                        self.installed_first(&mut items);
+                    }
                     for e in &items {
                         self.side_row(ui, t, ctx, e, width);
                     }
@@ -383,13 +396,18 @@ impl Library {
 
     /// Favorites, your collections and Steam's dynamic ones, each with its
     /// games (after the search and filters).
-    fn groups<'a>(&self, state: &'a client::State, local: &'a local::LocalState) -> Vec<Group<'a>> {
-        let all = self.filtered_in(state, local, self.filter);
-        let pick = |f: &dyn Fn(&Entry) -> bool| -> Vec<Entry<'a>> {
-            let mut v: Vec<Entry<'a>> = all.iter().filter(|e| f(e)).map(|e| Entry { app_id: e.app_id, name: e.name, installed: e.installed, owned: e.owned }).collect();
-            v.sort_by_key(|e| e.name.to_lowercase());
-            v
-        };
+    pub(super) fn groups<'a>(&self, state: &'a client::State, local: &'a local::LocalState) -> Vec<Group<'a>> {
+        if self.favorites.is_empty() && self.collections.is_empty() && self.dynamic.is_empty() {
+            return Vec::new();
+        }
+        let mut all = self.filtered_in(state, local, self.filter);
+        all.sort_by_cached_key(|e| e.name.to_lowercase());
+        self.groups_from_sorted(&all)
+    }
+
+    /// Filtering the same alphabetical list keeps each collection in name order.
+    pub(super) fn groups_from_sorted<'a>(&self, all: &[Entry<'a>]) -> Vec<Group<'a>> {
+        let pick = |f: &dyn Fn(&Entry) -> bool| all.iter().filter(|e| f(e)).copied().collect();
         let mut groups: Vec<Group<'a>> = Vec::new();
         if !self.favorites.is_empty() {
             groups.push(("favorite".into(), t!("Favorites").to_string(), pick(&|e| self.favorites.contains(&e.app_id)), None));
@@ -413,6 +431,7 @@ impl Library {
             (Some(id), _) => self.game_page(id, ui, t, ctx),
             (None, Tab::Collections) => self.collections_page(ui, t, ctx),
             (None, Tab::News) => self.news_page(ui, t, ctx),
+            (None, Tab::Home) if self.on_client_home(t) => self.client_home(ui, t, ctx),
             (None, Tab::Home) => match self.view {
                 View::Home => self.home(ui, t, ctx),
                 View::Grid | View::List => self.all_games(ui, t, ctx),
@@ -451,14 +470,20 @@ impl Library {
     /// Sort order and card size, in a popup.
     fn sort_button(&mut self, ui: &mut Ui, t: &Theme) {
         let r = small_box(ui, t, icons::SORT, t!("Sort"), false);
-        egui::Popup::from_toggle_button_response(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        egui::Popup::from_toggle_button_response(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| { w::menu_panel(ui, t, |ui| {
             ui.label(w::body_s(t, t!("Sort by"), t.text_dim));
-            w::segmented(ui, t, &mut self.sort, &[(Sort::Name, t!("Name")), (Sort::Recent, t!("Recent")), (Sort::Playtime, t!("Hours")), (Sort::Size, t!("Size"))]);
+            w::segmented(ui, t, &mut self.sort, &[(Sort::Name, t!("Name")), (Sort::Added, t!("Added")), (Sort::Recent, t!("Recent")), (Sort::Playtime, t!("Hours")), (Sort::Size, t!("Size"))]);
+            ui.add_space(t.spacing.sm);
+            let mut first = !self.installed_mixed;
+            if w::check(ui, t, &mut first, w::body_s(t, t!("Installed games first"), t.text_dim)).changed() {
+                self.installed_mixed = !first;
+            }
             if self.view != View::List {
                 ui.add_space(t.spacing.sm);
                 ui.label(w::body_s(t, t!("Tile size"), t.text_dim));
                 ui.add(egui::Slider::new(&mut self.tile, 110.0..=260.0).show_value(false));
             }
+});
         });
     }
 
@@ -521,8 +546,8 @@ impl Library {
             MainAction::StorePage => (Some(icons::STORE), t!("Store page"), Some(MenuAct::Store)),
             _ => (None, "", None),
         };
-        let last = last_played(ctx.state, e).or_else(|| self.shortcut_played(e.app_id)).map(ui::date);
-        let played = minutes_played(ctx.state, e).filter(|m| *m > 0).map(ui::playtime);
+        let last = self.last_played(e).map(ui::date);
+        let played = self.minutes_played(e).filter(|m| *m > 0).map(ui::playtime);
         let info = w::TileInfo { action: icon, action_tip: tip, last_played: last.as_deref(), playtime: played.as_deref() };
         let (r, clicked) = w::game_card_info(ui, t, &shortcuts::capsule(id), &shortcuts::header(id), e.name, ready(e), width, &info);
         self.game_menu(t, &r, id, e.installed.is_some(), ctx.state.playing == Some(id));
@@ -582,8 +607,8 @@ impl Library {
                 ui.set_clip_rect(ui.clip_rect().intersect(Rect::from_min_max(pos2(buttons.left(), rect.top()), pos2(buttons.left() + room, rect.bottom()))));
                 // The facts, most important first, while they fit whole.
                 let mut facts = vec![
-                    Fact::new(icons::CALENDAR, t!("Last played"), last_played(ctx.state, e).or_else(|| self.shortcut_played(e.app_id)).map(ui::date).unwrap_or_else(|| t!("Never").to_string())),
-                    Fact::new(icons::CLOCK, t!("Play time"), minutes_played(ctx.state, e).map(ui::playtime).unwrap_or_else(|| "—".into())),
+                    Fact::new(icons::CALENDAR, t!("Last played"), self.last_played(e).map(ui::date).unwrap_or_else(|| t!("Never").to_string())),
+                    Fact::new(icons::CLOCK, t!("Play time"), self.minutes_played(e).map(ui::playtime).unwrap_or_else(|| "—".into())),
                 ];
                 if let Some((got, total)) = achievements(ctx.state, id) {
                     facts.push(Fact { bar: Some(got as f32 / total as f32), ..Fact::new(icons::TROPHY, t!("Achievements"), format!("{got}/{total}")) });
@@ -707,11 +732,13 @@ impl Library {
             let gap = t.spacing.lg;
             let cols = (((ui.available_width() + gap) / (card.x + gap)).floor() as usize).max(1);
             let width = (ui.available_width() - gap * (cols - 1) as f32) / cols as f32;
+            let img_h = (width * 0.5).round();
+            let height = t.typography.body_s.size + (t.spacing.sm - 2.0) + img_h + (t.spacing.sm - 2.0) + t.typography.body_m.size * 2.7 + t.spacing.xs + t.typography.body_l.size + 4.0;
             for row in posts.chunks(cols) {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
                     for (id, index, e) in row {
-                        self.news_card(ui, t, ctx, *id, *index, e, vec2(width, card.y), now);
+                        self.news_card(ui, t, ctx, *id, *index, e, vec2(width, height.max(card.y)), now);
                     }
                 });
                 ui.add_space(gap);
@@ -724,18 +751,21 @@ impl Library {
     /// A game's page (Figma "library home" `324:1652`): its hero picture,
     /// the play bar, the links under it, then the cards and the news.
     pub(super) fn game_page(&mut self, id: AppId, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
-        let all = entries(ctx.state, ctx.local);
-        let Some(e) = all.iter().find(|e| e.app_id == id) else {
+        let Some(e) = super::super::entry(ctx.state, ctx.local, id) else {
             self.selected = None;
             return;
         };
         let (name, installed, owned) = (e.name.to_string(), e.installed.cloned(), e.owned.cloned());
-        drop(all);
         let download = ctx.state.downloads.get(&id).cloned().filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed));
         let queued = ctx.state.download_queue.contains(&id);
         if owned.is_some() && !ctx.state.achievement_list.contains_key(&id) && ctx.state.online() && self.asked_achievements.insert(id) {
             ctx.send(client::Command::LoadAchievements { app_id: id, language: i18n::language().steam_name().into() });
         }
+        if ctx.state.family.is_none() && ctx.state.online() && !self.asked_family {
+            self.asked_family = true;
+            ctx.send(client::Command::LoadFamily { language: i18n::language().steam_name().into() });
+        }
+        self.load_friends_play(ctx, id);
         let side = (t.spacing.xl + t.spacing.sm + 2.0).round();
         egui::ScrollArea::vertical().id_salt(("game", id)).auto_shrink([false, false]).show(ui, |ui| {
             // The hero, fading into the page.
@@ -775,10 +805,52 @@ impl Library {
                     self.cards(ui, t, ctx, id, installed.as_ref(), owned.as_ref());
                     self.activity(ui, t, id);
                 }
+                self.screenshots_section(ui, t, ctx, id);
                 ui.add_space(t.spacing.xl * 2.0);
             });
         });
         self.dialogs(ui, t, ctx, id, &name, installed.as_ref());
+    }
+
+    /// This game's screenshots on this PC, newest first, with the way to the
+    /// manager. Nothing drawn when it has none.
+    fn screenshots_section(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: AppId) {
+        if ctx.local.steam_root.as_os_str().is_empty() || ctx.state.steam_id == 0 {
+            return;
+        }
+        let account = model::account_id(ctx.state.steam_id);
+        let shots = local::screenshots::list_game(&ctx.local.steam_root, account, u64::from(id));
+        if shots.is_empty() {
+            return;
+        }
+        ui.add_space(t.spacing.xl);
+        ui.horizontal(|ui| {
+            ui.label(w::heading_s(t, t!("Screenshots"), t.text));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if w::button(ui, t, None, t!("View all"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                    ctx.navigate(crate::builtin::screenshots::PAGE, Some(id.to_string()));
+                }
+            });
+        });
+        ui.add_space(t.spacing.md);
+        let n = shots.len().min(6);
+        let gap = t.spacing.md;
+        let tile_w = ((ui.available_width() - gap * (n.saturating_sub(1)) as f32) / n as f32).clamp(120.0, 360.0);
+        let tile_h = (tile_w * 9.0 / 16.0).round();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for s in shots.iter().take(n) {
+                let (rect, r) = ui.allocate_exact_size(vec2(tile_w, tile_h), Sense::click());
+                if !ui.is_rect_visible(rect) {
+                    continue;
+                }
+                let url = crate::builtin::screenshots::uri(s.thumbnail.as_ref().unwrap_or(&s.path));
+                w::image_or_skeleton(ui, t, rect, &url, t.corner_small());
+                if r.clicked() {
+                    ctx.navigate(crate::builtin::screenshots::PAGE, Some(format!("view:{}/{}", s.game, s.name)));
+                }
+            }
+        });
     }
 
     /// The name, the main button, the facts and the buttons at the right.
@@ -861,7 +933,7 @@ impl Library {
             // Where the game's Steam features come from (see docs/steam-compatibility.md).
             // Worked out in the background: reading the install folder
             // would hold up the frame (the fact appears a moment later).
-            let mode = owned.and_then(|o| client::launch_mode_peek(o, &g.install_dir));
+            let mode = owned.and_then(|o| client::launch_mode_peek(o, &g.install_dir, self.launch_index(id)));
             if owned.is_some() && mode.is_none() {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
             }
@@ -973,7 +1045,7 @@ impl Library {
             }
             Some(g) => {
                 // The Windows version of an anti-cheat game on a Mac (or no runner left): say why instead.
-                if let Some(why) = owned.and_then(|o| super::blocked_launch(o, &g.install_dir)) {
+                if let Some(why) = owned.and_then(|o| super::blocked_launch(o, &g.install_dir, self.launch_index(id))) {
                     ui.add_enabled_ui(false, |ui| w::play_button(ui, t, t!("Play"))).response.on_disabled_hover_text(why);
                 } else if w::play_button(ui, t, t!("Play")).clicked() {
                     self.launch_game(ctx, id, g.install_dir.clone());
@@ -1066,23 +1138,11 @@ impl Library {
         });
     }
 
-    /// The left column: friends, achievements, DLC, Workshop, notes, details.
+    /// The left column: family, friends, achievements, DLC, Workshop, notes, details.
     fn cards(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: AppId, installed: Option<&InstalledGame>, owned: Option<&model::OwnedApp>) {
         ui.spacing_mut().item_spacing.y = t.spacing.lg;
-        // Friends playing it now.
-        let friends: Vec<_> = ctx.state.friend_list().into_iter().filter(|p| p.game_app_id == Some(id)).collect();
-        if !friends.is_empty() {
-            w::card(t).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(w::body_l(t, t!("Friends playing now"), t.text));
-                ui.add_space(t.spacing.xs);
-                ui.horizontal_wrapped(|ui| {
-                    for p in friends {
-                        w::avatar(ui, t, &art::avatar(p.avatar_hash.as_deref()), 53.0, Some(t.in_game)).on_hover_text(&p.name);
-                    }
-                });
-            });
-        }
+        self.family_card(ui, t, ctx, id);
+        self.friends_card(ui, t, ctx, id);
         self.achievements_card(ui, t, ctx, id);
         self.dlc_strip(ui, t, ctx, id);
         // Workshop.
@@ -1158,6 +1218,113 @@ impl Library {
         });
     }
 
+    /// Ask which friends play this game, again when the answer gets old.
+    pub(crate) fn load_friends_play(&mut self, ctx: &mut Ctx, id: AppId) {
+        const EVERY: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+        if is_shortcut(id) || !ctx.state.online() || self.asked_friends_play.get(&id).is_some_and(|asked| asked.elapsed() < EVERY) {
+            return;
+        }
+        self.asked_friends_play.insert(id, std::time::Instant::now());
+        ctx.send(client::Command::LoadFriendsPlay { app_id: id });
+    }
+
+    /// Friends who play it, played it, own it or wish for it, like Steam's:
+    /// (key, title, friends), without the empty groups.
+    pub(crate) fn friend_groups(state: &client::State, id: AppId) -> Vec<(&'static str, &'static str, Vec<client::friends_play::Friend>)> {
+        let g = client::friends_play::groups(id, state.friend_list(), state.friends_play.get(&id));
+        let mut groups = vec![
+            ("playing", t!("Friends playing now"), g.playing),
+            ("recent", t!("Friends who played recently"), g.recent),
+            ("before", t!("Friends who played before"), g.before),
+            ("own", t!("Friends who own it"), g.own),
+            ("wishlist", t!("Friends who have it on their wishlist"), g.wishlist),
+        ];
+        groups.retain(|(.., friends)| !friends.is_empty());
+        groups
+    }
+
+    /// How long a friend has played: the past two weeks, then in all.
+    pub(crate) fn friend_times(f: &client::friends_play::Friend) -> Vec<String> {
+        let mut out = Vec::new();
+        if f.recent_minutes > 0 {
+            out.push(t!("{time} past 2 weeks", time = ui::playtime(f.recent_minutes)));
+        }
+        if f.total_minutes > 0 {
+            out.push(t!("{time} on record", time = ui::playtime(f.total_minutes)));
+        }
+        out
+    }
+
+    /// Family group copies of a game you don't personally own.
+    pub(crate) fn family_copies(state: &client::State, id: AppId) -> Option<Vec<model::Persona>> {
+        let shared = state.family.as_ref()?.as_ref().ok()?.family.as_ref()?.shared.iter().find(|a| a.app_id == id)?;
+        if shared.excluded || shared.owners.contains(&state.steam_id) {
+            return None;
+        }
+        let owners: Vec<model::Persona> = shared
+            .owners
+            .iter()
+            .filter(|&&owner| owner != state.steam_id)
+            .map(|&owner| state.persona(owner))
+            .collect();
+        (!owners.is_empty()).then_some(owners)
+    }
+
+    /// Shows how many copies of a game are available in your Steam Family and who owns them.
+    fn family_card(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: AppId) {
+        let Some(owners) = Self::family_copies(ctx.state, id) else { return };
+        let count = owners.len();
+        let heading = if count == 1 {
+            t!("1 copy available in your Steam Family").to_string()
+        } else {
+            t!("{n} copies available in your Steam Family", n = count)
+        };
+        w::card(t).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(w::text(icons::USERS_THREE, 18.0, t.accent));
+                ui.label(w::body_l(t, &heading, t.text));
+            });
+            ui.add_space(t.spacing.xs);
+            let names = owners.iter().map(|p| p.display_name()).collect::<Vec<_>>().join(", ");
+            ui.label(w::body_s(t, t!("Owned by: {names}", names = names), t.text_dim));
+            ui.add_space(t.spacing.xs);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(t.spacing.sm, t.spacing.xs);
+                for p in &owners {
+                    let (r, resp) = ui.allocate_exact_size(vec2(t.dense(32.0), t.dense(32.0)), Sense::click());
+                    let color = crate::shell::status_color(t, p);
+                    w::paint_presence_avatar(ui, t, r, &art::avatar(p.avatar_hash.as_deref()), Some(color));
+                    if resp.on_hover_text(p.display_name()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        ctx.navigate("profile", Some(p.steam_id.to_string()));
+                    }
+                }
+            });
+        });
+    }
+
+    /// The friends in [`Self::friend_groups`]. Nothing drawn when there are none.
+    fn friends_card(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: AppId) {
+        let groups = Self::friend_groups(ctx.state, id);
+        if groups.is_empty() {
+            return;
+        }
+        w::card(t).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let mut first = true;
+            for (key, title, friends) in &groups {
+                if !std::mem::take(&mut first) {
+                    ui.add_space(t.spacing.md);
+                }
+                ui.label(w::body_l(t, *title, t.text));
+                ui.add_space(t.spacing.xs);
+                if let Some(who) = friends_row(ui, t, ui.scope_id().with(("game-friends", id, *key)), friends) {
+                    ctx.navigate("profile", Some(who.to_string()));
+                }
+            }
+        });
+    }
+
     /// Your achievements and the ones still locked (Figma "Frame 136" `713:7675`).
     fn achievements_card(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: AppId) {
         let Some(Ok(list)) = ctx.state.achievement_list.get(&id) else { return };
@@ -1221,6 +1388,39 @@ impl Library {
         recent.sort_by_key(|g| std::cmp::Reverse(g.1));
         recent.into_iter().map(|g| g.0).collect()
     }
+}
+
+/// A row of friends' pictures, the rest behind a "+N" that opens them all.
+/// Returns the friend clicked.
+fn friends_row(ui: &mut Ui, t: &Theme, id: egui::Id, friends: &[client::friends_play::Friend]) -> Option<model::SteamId> {
+    const SIZE: f32 = 53.0;
+    let gap = t.spacing.sm;
+    let fit = (((ui.available_width() + gap) / (SIZE + gap)).floor() as usize).max(2);
+    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let shown = if open || friends.len() <= fit { friends.len() } else { fit - 1 };
+    let mut clicked = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(gap);
+        for f in &friends[..shown] {
+            let p = &f.persona;
+            let tip = std::iter::once(p.display_name()).chain(Library::friend_times(f)).collect::<Vec<_>>().join("\n");
+            let status = Some(crate::shell::status_color(t, p));
+            if w::avatar(ui, t, &art::avatar(p.avatar_hash.as_deref()), SIZE, status).on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                clicked = Some(p.steam_id);
+            }
+        }
+        if friends.len() > fit {
+            let (label, tip) = if open { (icons::CARET_UP.to_string(), t!("Show less")) } else { (format!("+{}", friends.len() - shown), t!("Show all")) };
+            let (r, resp) = ui.allocate_exact_size(Vec2::splat(SIZE), Sense::click());
+            ui.painter().circle_filled(r.center(), SIZE / 2.0, if resp.hovered() { t.surface_hover } else { t.raised });
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, label, t.typography.body_m.font(), t.text);
+            if resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                open = !open;
+                ui.data_mut(|d| d.insert_temp(id, open));
+            }
+        }
+    });
+    clicked
 }
 
 /// Ready to play: installed, or a non-Steam game.
@@ -1304,22 +1504,6 @@ fn icon_stat_width(ui: &Ui, t: &Theme, label: &str, value: &str, bar: bool) -> f
     (t.typography.body_l.size * 1.9).round() + t.spacing.md + l.max(v) + 1.0
 }
 
-/// When a game was last played: this PC's record, else the account's.
-fn last_played(state: &client::State, e: &Entry) -> Option<u64> {
-    e.installed.and_then(|g| g.last_played).filter(|t| *t > 0).or_else(|| match state.player_games.get(&state.steam_id) {
-        Some(Ok(list)) => list.iter().find(|g| g.app_id == e.app_id).and_then(|g| g.last_played),
-        _ => None,
-    })
-}
-
-/// Minutes played: this PC's record, else the account's.
-fn minutes_played(state: &client::State, e: &Entry) -> Option<u64> {
-    e.installed.and_then(|g| g.playtime_minutes).or_else(|| match state.player_games.get(&state.steam_id) {
-        Some(Ok(list)) => list.iter().find(|g| g.app_id == e.app_id).map(|g| g.playtime_minutes),
-        _ => None,
-    })
-}
-
 /// (unlocked, total) achievements, when Steam has sent them.
 fn achievements(state: &client::State, id: AppId) -> Option<(u32, u32)> {
     state
@@ -1334,7 +1518,7 @@ fn achievements(state: &client::State, id: AppId) -> Option<(u32, u32)> {
 }
 
 /// (year, month 1–12) of a time.
-fn month_of(unix: u64) -> (i64, u32) {
+pub(super) fn month_of(unix: u64) -> (i64, u32) {
     let days = (unix / 86_400) as i64;
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -1347,7 +1531,7 @@ fn month_of(unix: u64) -> (i64, u32) {
 }
 
 /// "October", or "October 2024" for an earlier year.
-fn month_label((year, month): (i64, u32)) -> String {
+pub(super) fn month_label((year, month): (i64, u32)) -> String {
     let names = [t!("January"), t!("February"), t!("March"), t!("April"), t!("May|month"), t!("June"), t!("July"), t!("August"), t!("September"), t!("October"), t!("November"), t!("December")];
     let name = names[(month.clamp(1, 12) - 1) as usize];
     if year == month_of(super::now()).0 { name.to_string() } else { format!("{name} {year}") }

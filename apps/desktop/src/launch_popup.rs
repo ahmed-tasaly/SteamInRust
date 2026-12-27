@@ -39,6 +39,8 @@ struct View {
     stop: bool,
     /// "Choose" was clicked: show the main window, where a question waits.
     show_main: bool,
+    /// "Report issue" was clicked on a failed launch.
+    report: Option<String>,
 }
 
 #[derive(Clone)]
@@ -76,6 +78,19 @@ fn centered(screen: egui::Vec2, size: egui::Vec2) -> egui::Pos2 {
     (((screen - size) / 2.0).max(egui::Vec2::ZERO)).to_pos2()
 }
 
+/// A spinner at 20 frames a second. egui's own asks for the next frame at
+/// once, and Windows paints the topmost window first: this always-on-top
+/// window then kept the main one, behind it, from ever getting a frame. The
+/// app stood still, so it never heard that the game had started.
+fn spinner(ui: &mut egui::Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(ui.spacing().interact_size.y), Sense::hover());
+    let start = ui.input(|i| i.time % 1.0) as f32 * std::f32::consts::TAU;
+    let radius = rect.height() * 0.5 - 2.0;
+    let points = (0..=16).map(|i| rect.center() + radius * egui::Vec2::angled(start + i as f32 / 16.0 * 4.0)).collect();
+    ui.painter().add(egui::Shape::line(points, Stroke::new(3.0, color)));
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+}
+
 pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
     let now = ctx.input(|i| i.time);
     // A question (a Steam Cloud conflict) holds the launch: it's asked in
@@ -108,7 +123,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
         Stage::Running(_) => ShownStage::Running,
         Stage::Failed(e) => ShownStage::Failed(e.clone()),
     };
-    let (close, stop, show_main) = {
+    let (close, stop, show_main, report) = {
         let mut v = VIEW.lock().unwrap();
         if v.app_id != app_id {
             *v = View::default();
@@ -117,8 +132,14 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
         v.name = name.clone();
         v.stage = Some(stage);
         v.theme = app.prefs.theme.clone();
-        (std::mem::take(&mut v.close), std::mem::take(&mut v.stop), std::mem::take(&mut v.show_main))
+        (std::mem::take(&mut v.close), std::mem::take(&mut v.stop), std::mem::take(&mut v.show_main), v.report.take())
     };
+    if let Some(err) = report {
+        app.show_window(ctx);
+        app.open_report(format!("Failed to launch {name} ({app_id}): {err}"));
+        app.launch_popup = None;
+        return;
+    }
     if show_main {
         app.show_window(ctx);
     }
@@ -130,6 +151,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
         return;
     }
     let mut builder = egui::ViewportBuilder::default()
+        .with_transparent(false)
         .with_title(t!("Launching {name}", name = name))
         .with_inner_size(POPUP_SIZE)
         .with_resizable(false)
@@ -144,9 +166,9 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
         let mut v = view.lock().unwrap();
         let t = v.theme.clone();
         let (app_id, name, stage) = (v.app_id, v.name.clone(), v.stage.clone());
-        let (mut close, mut stop, mut show_main) = (false, false, false);
+        let (mut close, mut stop, mut show_main, mut report) = (false, false, false, None);
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(t.chrome).stroke(Stroke::new(1.0, t.border)).inner_margin(Margin::same(18)))
+            .frame(egui::Frame::new().fill(if w::client_menus(&t) { w::solid_fill(&t, &t.components.dialog) } else { t.chrome }).stroke(Stroke::new(1.0, t.border)).inner_margin(Margin::same(18)))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(160.0, 75.0), Sense::hover());
@@ -157,7 +179,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
                         match &stage {
                             Some(ShownStage::Launching) => {
                                 ui.horizontal(|ui| {
-                                    ui.add(egui::Spinner::new().color(t.accent));
+                                    spinner(ui, t.accent);
                                     ui.label(w::text(t!("Preparing to launch…"), 13.5, t.text_dim));
                                 });
                             }
@@ -168,7 +190,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
                                 ui.label(w::text(format!("{}  {}", icons::CHECK, t!("Running")), 13.5, t.play));
                             }
                             Some(ShownStage::Failed(e)) => {
-                                ui.add(egui::Label::new(w::text(format!("{}  {}", icons::WARNING, i18n::tr_dyn(e.as_str())), 13.0, t.danger)).wrap());
+                                ui.add(egui::Label::new(w::text(format!("{}  {}", icons::WARNING, i18n::tr_dyn(e.as_str())), 13.0, t.danger)).wrap().selectable(true));
                             }
                             None => {}
                         }
@@ -176,14 +198,19 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
                 });
                 ui.with_layout(Layout::bottom_up(Align::Max), |ui| {
                     ui.horizontal(|ui| {
-                        if w::button(ui, &t, None, t!("Close"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                        if crate::client_look::action(ui, &t, None, t!("Close"), w::Kind::Ghost, w::Size::Sm).clicked() {
                             close = true;
                         }
-                        if matches!(stage, Some(ShownStage::Waiting)) && w::button(ui, &t, Some(icons::CLOUD_CHECK), t!("Choose"), w::Kind::Primary, w::Size::Sm).clicked() {
+                        if let Some(ShownStage::Failed(err)) = &stage {
+                            if crate::client_look::action(ui, &t, Some(icons::WARNING), t!("Report issue"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                                report = Some(err.clone());
+                            }
+                        }
+                        if matches!(stage, Some(ShownStage::Waiting)) && crate::client_look::action(ui, &t, Some(icons::CLOUD_CHECK), t!("Choose"), w::Kind::Primary, w::Size::Sm).clicked() {
                             show_main = true;
                         }
                         let launching = matches!(stage, Some(ShownStage::Launching | ShownStage::Running));
-                        if launching && w::button(ui, &t, Some(icons::STOP), t!("Cancel"), w::Kind::Danger, w::Size::Sm).clicked() {
+                        if launching && crate::client_look::action(ui, &t, Some(icons::STOP), t!("Cancel"), w::Kind::Danger, w::Size::Sm).clicked() {
                             stop = true;
                             close = true;
                         }
@@ -193,6 +220,9 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
         v.close |= close;
         v.stop |= stop;
         v.show_main |= show_main;
+        if report.is_some() {
+            v.report = report;
+        }
         let _ = Color32::TRANSPARENT;
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     });
@@ -208,5 +238,19 @@ mod position_tests {
         assert_eq!(centered(vec2(1920.0, 1080.0), vec2(440.0, 170.0)), egui::pos2(740.0, 455.0));
         // A screen smaller than the popup: stays on it.
         assert_eq!(centered(vec2(400.0, 100.0), vec2(440.0, 170.0)), egui::pos2(0.0, 0.0));
+    }
+
+    /// Frames back to back here leave none for the window behind.
+    #[test]
+    fn the_spinner_leaves_time_for_the_main_window() {
+        let ctx = egui::Context::default();
+        let mut delay = std::time::Duration::ZERO;
+        for i in 0..10 {
+            let input = egui::RawInput { time: Some(i as f64), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| spinner(ui, Color32::WHITE));
+            out.textures_delta.clear();
+            delay = out.viewport_output.remove(&egui::ViewportId::ROOT).unwrap().repaint_delay;
+        }
+        assert!(delay >= std::time::Duration::from_millis(30) && delay <= std::time::Duration::from_millis(50), "{delay:?}");
     }
 }

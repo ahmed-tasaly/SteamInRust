@@ -57,7 +57,7 @@ pub struct State {
     pub cloud_syncing: std::collections::HashSet<AppId>,
     /// Games whose Workshop items download before they start: (done, total, current title).
     pub workshop_preparing: HashMap<AppId, (u32, u32, String)>,
-    pub comments: HashMap<SteamId, Result<model::Comments, String>>,
+    pub comments: HashMap<SteamId, Result<Option<crate::social::ProfileWall>, String>>,
     pub badges: HashMap<SteamId, Result<model::Badges, String>>,
     pub notifications: Option<model::Notifications>,
     /// Your chat emoticons, stickers and effects (asked for once).
@@ -85,6 +85,8 @@ pub struct State {
     pub servers: HashMap<String, Result<crate::a2s::ServerInfo, String>>,
     /// A game's achievement list, once loaded.
     pub achievement_list: HashMap<AppId, Result<Vec<model::Achievement>, String>>,
+    /// Your friends and a game, once loaded.
+    pub friends_play: HashMap<AppId, model::FriendsPlay>,
     pub downloads: HashMap<AppId, model::DownloadStatus>,
     pub download_queue: Vec<AppId>,
     /// Queued games that were set aside part-way, with how far they got.
@@ -129,6 +131,12 @@ pub struct State {
     /// When each friend last sent a typing notice (unix seconds).
     pub typing: HashMap<SteamId, u64>,
     pub playing: Option<AppId>,
+    /// Idle farming: the games farmed without launching, seconds at the
+    /// last [`Event::Idle`], and the pause/duration settings.
+    pub idle: crate::IdleStatus,
+    /// When [`State::idle`] last changed, to count on from its seconds
+    /// while farming is running (not paused).
+    pub idle_at: Option<std::time::Instant>,
     /// The running game's lobby, if it's in one ("Invite to lobby").
     pub game_lobby: Option<u64>,
     /// The running game's join string, rich presence `connect` ("Invite to game").
@@ -319,7 +327,7 @@ impl State {
             Event::AppNames(list) => self.app_names.extend(list.iter().cloned()),
             Event::Email { address, validated } => self.email = Some((address.clone(), *validated)),
             Event::Regions(_) => {}
-            Event::SteamCollections(_) | Event::SteamCollectionsSaved(_) | Event::QuickInvite(_) | Event::QuickInviteRedeemed { .. } | Event::UserSearch(_) => {}
+            Event::SteamCollections(_) | Event::SteamCollectionsSaved(_) | Event::QuickInvite(_) | Event::QuickInviteRedeemed { .. } | Event::UserSearch { .. } => {}
             Event::CloudSyncing { app_id } => {
                 self.workshop_preparing.remove(app_id);
                 self.cloud_syncing.insert(*app_id);
@@ -390,6 +398,11 @@ impl State {
                 }
                 self.achievement_list.insert(*app_id, result.clone());
             }
+            Event::FriendsPlay { app_id, result } => match result {
+                Ok(play) => drop(self.friends_play.insert(*app_id, play.clone())),
+                // What came before stays; the page asks again later.
+                Err(e) => tracing::debug!("friends who play {app_id}: {e}"),
+            },
             Event::AchievementProgress(list) => {
                 for (app, unlocked, total) in list {
                     self.achievements.insert(*app, (*unlocked, *total));
@@ -463,6 +476,10 @@ impl State {
                 // Show it on our own status right away, like Steam.
                 let me = self.steam_id;
                 self.personas.entry(me).or_insert_with(|| Persona { steam_id: me, ..Default::default() }).game_app_id = Some(*app_id);
+            }
+            Event::Idle(status) => {
+                self.idle = status.clone();
+                self.idle_at = (!status.games.is_empty() && status.paused_for.is_none()).then(std::time::Instant::now);
             }
             Event::GameStopped { .. } => {
                 self.playing = None;

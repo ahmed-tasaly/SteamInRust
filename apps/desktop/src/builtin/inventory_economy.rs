@@ -250,7 +250,7 @@ impl Inventory {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
         }
         let mut close = false;
-        egui::Modal::new(egui::Id::unique("economy-dialog")).show(ui.ctx(), |ui| {
+        crate::client_look::modal(t, egui::Id::unique("economy-dialog")).show(ui.ctx(), |ui| {
             ui.set_width(t.dense(440.0));
             let e = &mut self.economy;
             close = match &mut dialog {
@@ -505,7 +505,7 @@ fn head(ui: &mut Ui, t: &Theme, title: &str, name: &str, image: &str) {
             w::paint_contain(ui, r.shrink(t.spacing.xs), image, Align2::CENTER_CENTER);
         }
         ui.vertical(|ui| {
-            ui.label(w::heading_s(t, title, t.text));
+            crate::client_look::title(ui, t, w::heading_s(t, title, t.text));
             ui.add(egui::Label::new(w::body_m(t, name, t.text_dim)).wrap());
         });
     });
@@ -544,7 +544,7 @@ fn loading(ui: &mut Ui, t: &Theme) {
 
 fn close_only(ui: &mut Ui, t: &Theme) -> bool {
     ui.add_space(t.spacing.md);
-    w::button(ui, t, None, t!("Close"), w::Kind::Ghost, w::Size::Md).clicked()
+    crate::client_look::action(ui, t, None, t!("Close"), w::Kind::Ghost, w::Size::Md).clicked()
 }
 
 impl Economy {
@@ -561,18 +561,18 @@ impl Economy {
         }
         ui.add_space(t.spacing.md);
         let (mut go, mut close) = (false, false);
-        ui.horizontal(|ui| {
+        crate::client_look::button_row(ui, t, |ui| {
             let enabled = enabled && !self.busy && !self.uncertain;
             ui.add_enabled_ui(enabled, |ui| {
-                go = w::button(ui, t, Some(icons::CHECK), label, w::Kind::Primary, w::Size::Md).clicked() && enabled;
+                go = crate::client_look::action(ui, t, Some(icons::CHECK), label, w::Kind::Primary, w::Size::Md).clicked() && enabled;
             });
             if self.busy {
                 ui.add(egui::Spinner::new().color(t.accent));
                 if self.waiting_for_phone {
-                    close = w::button(ui, t, None, t!("Close"), w::Kind::Ghost, w::Size::Md).clicked();
+                    close = crate::client_look::action(ui, t, None, t!("Close"), w::Kind::Ghost, w::Size::Md).clicked();
                 }
             } else {
-                close = w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked();
+                close = crate::client_look::action(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked();
             }
         });
         (go, close)
@@ -848,7 +848,7 @@ impl Economy {
 
 /// What came out of a booster pack.
 fn cards_body(ui: &mut Ui, t: &Theme, cards: &[BoosterCard]) -> bool {
-    ui.label(w::heading_s(t, t!("Your new cards"), t.text));
+    crate::client_look::title(ui, t, w::heading_s(t, t!("Your new cards"), t.text));
     ui.add_space(t.spacing.md);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(t.spacing.md, t.spacing.md);

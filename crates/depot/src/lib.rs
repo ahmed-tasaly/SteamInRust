@@ -4,6 +4,7 @@
 //! - [`manifest`]: depot manifests (file lists with chunk maps).
 //! - [`chunk`]: decrypt + decompress chunks (VZip/LZMA, VZstd, zip).
 //! - [`install`]: install/update a set of depots into a folder.
+//! - [`patch`]: writing an update's changes into the installed files.
 //!
 //! Getting depot keys, manifest request codes and the server list needs a
 //! logged-in CM connection; that orchestration lives in the `client` crate.
@@ -13,11 +14,13 @@ pub mod chunk;
 pub mod crypto;
 pub mod install;
 pub mod manifest;
+pub mod patch;
 pub mod resume;
 
 pub use cdn::{Cdn, Server};
-pub use install::{DepotJob, Phase, Progress, Report, install};
+pub use install::{DepotJob, Phase, Progress, Report, install, update};
 pub use manifest::Manifest;
+pub use patch::Patching;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -31,6 +34,9 @@ pub enum Error {
     Decode(#[from] prost::DecodeError),
     #[error("decryption failed: {0}")]
     Crypto(String),
+    /// Bytes missing on the drive.
+    #[error("Not enough disk space: needs {} MB more", .0.div_ceil(1_048_576))]
+    NoSpace(u64),
     #[error("no content servers available")]
     NoServers,
     #[error("cancelled")]

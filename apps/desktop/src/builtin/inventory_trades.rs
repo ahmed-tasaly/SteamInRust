@@ -391,7 +391,7 @@ impl Inventory {
             _ => None,
         };
         let mut close = false;
-        egui::Modal::new(egui::Id::unique("trade-confirm")).show(ui.ctx(), |ui| {
+        crate::client_look::modal(t, egui::Id::unique("trade-confirm")).show(ui.ctx(), |ui| {
             ui.set_width(400.0);
             let (title, body, label, kind) = match action {
                 TradeAction::Accept => {
@@ -406,17 +406,17 @@ impl Inventory {
                 TradeAction::Decline => (t!("Decline this trade?"), t!("The offer goes away and nothing is traded.").to_string(), t!("Decline"), w::Kind::Danger),
                 TradeAction::Cancel => (t!("Cancel this offer?"), t!("They won't be able to accept it any more.").to_string(), t!("Cancel offer"), w::Kind::Danger),
             };
-            ui.label(w::text_bold(title, 18.0, t.text));
+            crate::client_look::title(ui, t, w::text_bold(title, 18.0, t.text));
             ui.add_space(4.0);
             ui.add(egui::Label::new(w::text(body, 13.0, t.text_dim)).wrap());
             ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                if w::button(ui, t, None, label, kind, w::Size::Md).clicked() {
+            crate::client_look::button_row(ui, t, |ui| {
+                if crate::client_look::action(ui, t, None, label, kind, w::Size::Md).clicked() {
                     self.trades.busy.insert(id);
                     ctx.send(Command::RespondTradeOffer { id, partner, action });
                     close = true;
                 }
-                if w::button(ui, t, None, t!("Not now"), w::Kind::Ghost, w::Size::Md).clicked() {
+                if crate::client_look::action(ui, t, None, t!("Not now"), w::Kind::Ghost, w::Size::Md).clicked() {
                     close = true;
                 }
             });
@@ -522,9 +522,9 @@ impl Inventory {
         });
         if b.review {
             let mut close = false;
-            egui::Modal::new(egui::Id::unique("trade-review")).show(ui.ctx(), |ui| {
+            crate::client_look::modal(t, egui::Id::unique("trade-review")).show(ui.ctx(), |ui| {
                 ui.set_width(420.0);
-                ui.label(w::text_bold(t!("Send this offer to {name}?", name = name), 18.0, t.text));
+                crate::client_look::title(ui, t, w::text_bold(t!("Send this offer to {name}?", name = name), 18.0, t.text));
                 ui.add_space(4.0);
                 ui.label(w::text(t!("You give {give} items and get {get}.", give = b.give.len(), get = b.get.len()), 13.0, t.text_dim));
                 let (give, all_give) = value(ctx, b.give.iter().cloned());
@@ -533,13 +533,13 @@ impl Inventory {
                     ui.label(w::text(t!("Market value: you give {give}, you get {get}.", give = money(ctx, give, all_give), get = money(ctx, get, all_get)), 13.0, t.text_dim));
                 }
                 ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    if w::button(ui, t, Some(icons::SWAP), t!("Send offer"), w::Kind::Primary, w::Size::Md).clicked() {
+                crate::client_look::button_row(ui, t, |ui| {
+                    if crate::client_look::action(ui, t, Some(icons::SWAP), t!("Send offer"), w::Kind::Primary, w::Size::Md).clicked() {
                         b.sending = true;
                         ctx.send(Command::SendTradeOffer { partner, give: assets(&b.give), get: assets(&b.get), message: b.message.trim().to_string(), counter: b.counter, token: b.token.clone() });
                         close = true;
                     }
-                    if w::button(ui, t, None, t!("Not now"), w::Kind::Ghost, w::Size::Md).clicked() {
+                    if crate::client_look::action(ui, t, None, t!("Not now"), w::Kind::Ghost, w::Size::Md).clicked() {
                         close = true;
                     }
                 });
@@ -802,7 +802,7 @@ fn trade_side(
         egui::Popup::from_toggle_button_response(&r)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .width(460.0)
-            .show(|ui| tag_filters(ui, t, &mut side.tags, &tradable));
+            .show(|ui| w::menu_panel(ui, t, |ui| tag_filters(ui, t, &mut side.tags, &tradable)));
         sort_menu(ui, t, owner, &mut side.sort, prices);
     });
     if !prices && side.sort == Sort::Price {
@@ -887,7 +887,7 @@ fn game_picker(ui: &mut Ui, t: &Theme, owner: SteamId, tabs: &[(AppId, u64, Stri
     let label = if cur.4 > 0 { format!("{name}  {}  {}", cur.4, icons::CARET_DOWN) } else { format!("{name}  {}", icons::CARET_DOWN) };
     let r = w::image_chip(ui, t, Some(&icon(cur)), &label, false).on_hover_text(&cur.2);
     let find_id = egui::Id::unique(("trade-game-find", owner));
-    egui::Popup::from_toggle_button_response(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(300.0).show(|ui| {
+    egui::Popup::from_toggle_button_response(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(300.0).show(|ui| { w::menu_panel(ui, t, |ui| {
         let mut find: String = ui.data_mut(|d| d.get_temp(find_id).unwrap_or_default());
         if tabs.len() > 6 {
             w::search(ui, t, &mut find, &t!("Search for a game"), 284.0);
@@ -919,6 +919,7 @@ fn game_picker(ui: &mut Ui, t: &Theme, owner: SteamId, tabs: &[(AppId, u64, Stri
             }
         });
         ui.data_mut(|d| d.insert_temp(find_id, find));
+});
     });
 }
 

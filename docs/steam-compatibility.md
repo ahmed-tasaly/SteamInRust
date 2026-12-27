@@ -22,6 +22,13 @@ A game's `steam_api64.dll` never talks to Steam itself. It loads the
 `HKCU\Software\Valve\Steam\ActiveProcess\SteamClientDll64`, checks that the
 process in `ActiveProcess\pid` is alive, then uses Steam's C++ interfaces.
 
+The "is alive" check opens the process with `PROCESS_QUERY_INFORMATION`.
+Windows refuses that when an elevated program (such as a shell replacement
+running as administrator) started SteamInRust with the user's normal token,
+and the game says Steam is not running. So before each launch SteamInRust
+makes the same check on itself and, if refused, gives the signed-in user that
+one right (`crates/client/src/process_access.rs`).
+
 `crates/steamclient` is a Rust replacement for that DLL (same 41 exports as
 Valve's). For a launch, SteamInRust:
 
@@ -30,7 +37,10 @@ Valve's). For a launch, SteamInRust:
    games) at its DLL, sets `pid` to itself and
    `ActiveUser` to your account (old values are saved);
 3. starts the game with `SteamAppId`, `SteamGameId`, `SteamClientLaunch=1`
-   and `STEAMINRUST_IPC=<pipe>|<token>`;
+   and `STEAMINRUST_IPC=<pipe>|<token>`, with SteamInRust's folder first on
+   `PATH` and the DLL shipped under Valve's names (`steamclient64.dll` for
+   64-bit games, `steamclient.dll` for 32-bit ones), so games that call
+   `LoadLibrary("steamclient64.dll")` by bare name find ours too;
 4. puts Valve's DLL path back as soon as the game has connected (or after
    5 minutes, for games that never use Steam), and the rest when the game
    closes. Values the official client
@@ -106,7 +116,9 @@ While developing, the launcher also finds
   `GameOverlayActivated_t` when it opens and closes. While it's open the game
   doesn't get mouse, keyboard or controller input: input messages for any of
   its windows go to the overlay, its raw input is paused, and XInput reports a
-  neutral controller. The Guide (Xbox) button opens and closes it. Vulkan, OpenGL and D3D9 games
+  neutral controller, as do the reports of a PlayStation controller the game
+  reads itself. The Guide (Xbox) or PS button opens and closes it, and the
+  controller can use it: D-pad, sticks and A or Cross. Vulkan, OpenGL and D3D9 games
   get a separate overlay window, and so does a game where drawing keeps failing
   (the overlay stops drawing there and the game carries on). Set `STEAMINRUST_NO_INGAME_OVERLAY=1` to turn the in-game one off.
 - **Invites**: the game's lobby and its rich presence `connect` decide what
@@ -268,8 +280,11 @@ While developing, the launcher also finds
   the player's own config, their Workshop choice per controller type, a
   config the game ships, or the game's official configs from its app info.
   Action sets and layers, digital and analog actions, origins, rumble.
-  Without bindings no controller is reported, so the game keeps its own
-  controller support. Tested: Spacewar's bindings found and parsed (no pad
+  Only for games that have Steam Input on for Xbox controllers in their app
+  info (`steamconfigurator3rdpartynative`), like Steam's default; Properties
+  → Controller turns it on or off for a game, from its next start. When it's
+  off or there are no bindings no controller is reported, so the game keeps
+  its own controller support. Tested: Spacewar's bindings found and parsed (no pad
   was connected for a button test).
 - **Callbacks and call results**: both the `Steam_BGetCallback` path
   (steam_api's manual dispatch) and `ISteamUtils::GetAPICallResult`.
@@ -438,6 +453,9 @@ Detection (`launch::anti_cheat`), safe side when unsure:
   `BattlEye`, `BEService`, `EAAntiCheat`, PunkBuster, XIGNCODE, GameGuard,
   EQU8, ACE, FACEIT, RICOCHET and other known names, or anything with
   "anticheat" in it;
+- `BlizzardBrowser` or `BlizzardError.exe` in the install folder: Blizzard's
+  anti-cheat is inside the game's own program (Overwatch), with no file to
+  recognize, so its games on Steam all count;
 - an install folder that can't be read.
 
 How it runs:

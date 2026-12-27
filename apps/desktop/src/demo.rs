@@ -18,6 +18,10 @@ pub fn fake_library() -> bool {
     fake_library_path().is_some()
 }
 
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
 pub fn events(local: &local::LocalState) -> Vec<Event> {
     const BASE: u64 = 76561197960265728;
     let me = BASE + 1;
@@ -38,6 +42,8 @@ pub fn events(local: &local::LocalState) -> Vec<Event> {
             1938090 => vec![1, 2, 22],
             _ => vec![2, 22],
         };
+        // When they came to the account, for "Date Added to Library".
+        a.added = now_secs().saturating_sub(86_400 * (3 + u64::from(a.app_id) % 97 * 6));
     }
 
     let friends = [
@@ -153,6 +159,7 @@ pub fn events(local: &local::LocalState) -> Vec<Event> {
 
 /// Sample inventory, market and support data (public Dota 2 items).
 fn inventory(me: u64, now: u64) -> Vec<Event> {
+    const BASE: u64 = 76561197960265728;
     use model::{InventoryApp, InventoryItem, MarketPrice, MyListing, MyListings, SupportMessage, SupportTicket};
     const ITEMS: &[(&str, &str, &str, &str, u64, &str, &str)] = &[
         ("Arms of Desolation", "Immortal arms", "Immortal", "Arms", 1138, "Shadow Fiend", "i0CoZ81Ui0m-9KwlBY1L_18myuGuq1wfhWSaZgMttydbPaERSR0Wqmu7LAocGIyi3kajH-Xcws6uIkSR7FN78Mj1-FT0fhn0jZmv_DBW_M2qbbdibvHHDTLJlLZ3s7NvFyjqzE1z5znVm9uucHiWO1coCMF1RbRZsRW6l9H5d7S1tUgGsHE"),
@@ -291,8 +298,24 @@ fn inventory(me: u64, now: u64) -> Vec<Event> {
         }])),
         Event::PlayerGames {
             steam_id: me,
-            result: Ok(vec![model::PlayerGame { app_id: 1145360, name: "Hades".into(), playtime_minutes: 2_710, playtime_2weeks: 185, last_played: Some(now - 3600), icon: None }]),
+            result: Ok(vec![
+                model::PlayerGame { app_id: 440, name: "Team Fortress 2".into(), playtime_minutes: 72_240, playtime_2weeks: 372, last_played: Some(now - 7200), icon: None },
+                model::PlayerGame { app_id: 570, name: "Dota 2".into(), playtime_minutes: 52_320, playtime_2weeks: 0, last_played: Some(now - 86_400 * 18), icon: None },
+                model::PlayerGame { app_id: 413150, name: "Stardew Valley".into(), playtime_minutes: 2_550, playtime_2weeks: 852, last_played: Some(now - 1800), icon: None },
+                model::PlayerGame { app_id: 1145360, name: "Hades".into(), playtime_minutes: 2_710, playtime_2weeks: 185, last_played: Some(now - 3600), icon: None },
+                model::PlayerGame { app_id: 730, name: "Counter-Strike 2".into(), playtime_minutes: 18_660, playtime_2weeks: 186, last_played: Some(now - 5400), icon: None },
+                model::PlayerGame { app_id: 292030, name: "The Witcher 3: Wild Hunt".into(), playtime_minutes: 3_840, playtime_2weeks: 0, last_played: Some(now - 86_400 * 40), icon: None },
+                model::PlayerGame { app_id: 620, name: "Portal 2".into(), playtime_minutes: 384, playtime_2weeks: 0, last_played: Some(now - 86_400 * 90), icon: None },
+            ]),
         },
+        Event::Idle(client::IdleStatus {
+            games: vec![(440, 6_137), (413150, 6_137), (1145360, 6_137), (730, 1_450)],
+            elapsed: 6_137,
+            duration: Some(4 * 3600),
+            paused_for: None,
+            pause_on_launch: true,
+            timed_out: false,
+        }),
         Event::Achievements {
             app_id: 1145360,
             result: Ok([
@@ -312,6 +335,20 @@ fn inventory(me: u64, now: u64) -> Vec<Event> {
                 ..Default::default()
             })
             .collect()),
+        },
+        // Portal 2: a friend in every group on its page (Ferris plays it now).
+        Event::FriendsPlay {
+            app_id: 620,
+            result: Ok({
+                let play = |i: u64, recent_minutes, total_minutes| model::FriendPlay { steam_id: BASE + 100 + i, recent_minutes, total_minutes };
+                model::FriendsPlay {
+                    in_game: vec![play(0, 214, 5_460)],
+                    recent: vec![play(1, 95, 1_310), play(2, 372, 2_050)],
+                    before: vec![play(3, 0, 640)],
+                    own: vec![play(4, 0, 0)],
+                    wishlist: vec![play(5, 0, 0)],
+                }
+            }),
         },
         Event::Notifications(model::Notifications {
             items: vec![

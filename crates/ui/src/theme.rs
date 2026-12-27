@@ -177,18 +177,21 @@ pub struct Tokens {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Backgrounds {
-    /// Pages with no area of their own (settings, downloads…).
+    /// Pages with no area of their own (settings…).
     pub page: Fill,
     pub store: Fill,
     pub library: Fill,
     pub community: Fill,
     pub profile: Fill,
+    /// The Downloads page; the same as `page` when left out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub downloads: Option<Fill>,
 }
 
 impl Default for Backgrounds {
     fn default() -> Self {
         let bg = Fill::Color(ColorRef::from("bg"));
-        Self { page: bg.clone(), store: bg.clone(), library: bg.clone(), community: bg.clone(), profile: bg }
+        Self { page: bg.clone(), store: bg.clone(), library: bg.clone(), community: bg.clone(), profile: bg, downloads: None }
     }
 }
 
@@ -431,6 +434,81 @@ pub enum Corners {
     Square,
 }
 
+/// How an area of the app is arranged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Arrangement {
+    /// SteamInRust's own arrangement.
+    #[default]
+    App,
+    /// Laid out like the official desktop client.
+    Client,
+}
+
+/// A part of the app whose arrangement can be chosen by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Area {
+    Header,
+    Footer,
+    Library,
+    Downloads,
+    Store,
+    Profile,
+    Settings,
+}
+
+impl Area {
+    pub const ALL: [Area; 7] = [Area::Header, Area::Footer, Area::Library, Area::Downloads, Area::Store, Area::Profile, Area::Settings];
+}
+
+/// Each area's [`Arrangement`] (`[layout.areas]`). Whatever a theme leaves
+/// out is the app's own, so themes from before this stay as they were.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Areas {
+    /// The bars at the top: menus, sections, page bar.
+    pub header: Arrangement,
+    /// The bar at the bottom. As `client` it shows whatever `status_bar` says.
+    pub footer: Arrangement,
+    pub library: Arrangement,
+    pub downloads: Arrangement,
+    pub store: Arrangement,
+    pub profile: Arrangement,
+    pub settings: Arrangement,
+}
+
+impl Areas {
+    /// Every area arranged the same way.
+    pub fn all(a: Arrangement) -> Self {
+        Self { header: a, footer: a, library: a, downloads: a, store: a, profile: a, settings: a }
+    }
+
+    pub fn get(&self, area: Area) -> Arrangement {
+        match area {
+            Area::Header => self.header,
+            Area::Footer => self.footer,
+            Area::Library => self.library,
+            Area::Downloads => self.downloads,
+            Area::Store => self.store,
+            Area::Profile => self.profile,
+            Area::Settings => self.settings,
+        }
+    }
+
+    pub fn set(&mut self, area: Area, a: Arrangement) {
+        let slot = match area {
+            Area::Header => &mut self.header,
+            Area::Footer => &mut self.footer,
+            Area::Library => &mut self.library,
+            Area::Downloads => &mut self.downloads,
+            Area::Store => &mut self.store,
+            Area::Profile => &mut self.profile,
+            Area::Settings => &mut self.settings,
+        };
+        *slot = a;
+    }
+}
+
 /// Layout choices the app reads instead of fixed sizes and places.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -462,6 +540,8 @@ pub struct Layout {
     /// the normal window's chat and pages with it. Never saved.
     #[serde(skip, default = "one")]
     pub tv: f32,
+    /// How each area is arranged. Last: it's a table of its own in the file.
+    pub areas: Areas,
 }
 
 impl Default for Layout {
@@ -482,6 +562,7 @@ impl Default for Layout {
             corners: Corners::Rounded,
             scale: 1.0,
             tv: 1.0,
+            areas: Areas::default(),
         }
     }
 }
@@ -722,6 +803,8 @@ pub struct Components {
     /// Popup menus' frame.
     pub menu: Component,
     pub menu_item: Component,
+    /// Dialogs' box, where the header is laid out like the client's.
+    pub dialog: Component,
     pub top_bar: Component,
     pub page_bar: Component,
     pub status_bar: Component,
@@ -1025,6 +1108,18 @@ impl Theme {
         }
     }
 
+    /// A length in the official client's own pixels, whatever the theme's
+    /// `scale`: what the `client` arrangements are measured in. On egui's own
+    /// grid (1/32 point), so everything placed with it stays aligned.
+    pub fn px(&self, x: f32) -> f32 {
+        (x * self.layout.tv / self.layout.scale.clamp(0.5, 2.0) * 32.0).round() / 32.0
+    }
+
+    /// Whether `area` is laid out like the official client.
+    pub fn is_client(&self, area: Area) -> bool {
+        self.layout.areas.get(area) == Arrangement::Client
+    }
+
     fn density_text(&self) -> f32 {
         match self.layout.density {
             Density::Comfortable => 1.0,
@@ -1076,7 +1171,7 @@ impl Theme {
                 out.push(format!("{what}: unknown color {:?}", c.0));
             }
         };
-        for (name, f) in [("backgrounds.page", &self.backgrounds.page), ("backgrounds.store", &self.backgrounds.store), ("backgrounds.library", &self.backgrounds.library), ("backgrounds.community", &self.backgrounds.community), ("backgrounds.profile", &self.backgrounds.profile)] {
+        for (name, f) in [("backgrounds.page", &self.backgrounds.page), ("backgrounds.store", &self.backgrounds.store), ("backgrounds.library", &self.backgrounds.library), ("backgrounds.community", &self.backgrounds.community), ("backgrounds.profile", &self.backgrounds.profile), ("backgrounds.downloads", self.backgrounds.downloads.as_ref().unwrap_or(&self.backgrounds.page))] {
             fill_colors(f, &mut |c| check(name, c));
         }
         for c in self.overlays.light.iter().chain(&self.overlays.dark) {
@@ -1166,20 +1261,25 @@ impl Theme {
         }
 
         ctx.set_visuals(v);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("theme-applied"), std::sync::Arc::new(self.clone())));
         let sp = self.spacing.clone();
         let text = self.typography.clone();
         let interact = self.dense(32.0);
         let k = self.density_text();
         let menu_pad = self.padding_of(menu);
+        // The client's menus are there at once; they don't fade in.
+        let fade = if self.is_client(Area::Header) { 0.0 } else { egui::Style::default().animation_time };
         ctx.global_style_mut(|s| {
             s.spacing.item_spacing = egui::vec2(sp.item, sp.item);
             s.spacing.button_padding = egui::vec2(sp.md + 2.0, sp.xs + 3.0);
             s.spacing.interact_size.y = interact;
             s.spacing.menu_margin = egui::Margin::symmetric(menu_pad.x as i8, menu_pad.y as i8);
-            s.spacing.scroll.bar_width = 6.0;
+            s.spacing.scroll.bar_width = 10.0;
             s.spacing.scroll.floating = true;
-            s.spacing.scroll.bar_inner_margin = 2.0;
+            s.spacing.scroll.bar_inner_margin = 3.0;
+            s.spacing.scroll.handle_min_length = 28.0;
             s.interaction.selectable_labels = false;
+            s.animation_time = fade;
             use egui::TextStyle::*;
             let f = |st: TextStyle| FontId::new(st.size * k, st.weight.family());
             s.text_styles = [
@@ -1191,6 +1291,11 @@ impl Theme {
             ]
             .into();
         });
+    }
+
+    /// The theme last applied to `ctx`, for shared pieces that aren't handed one.
+    pub fn current(ctx: &egui::Context) -> Option<std::sync::Arc<Theme>> {
+        ctx.data(|d| d.get_temp(egui::Id::unique("theme-applied")))
     }
 
     fn font_key(&self) -> String {
@@ -1228,6 +1333,7 @@ impl Components {
             ("check", &self.check),
             ("menu", &self.menu),
             ("menu_item", &self.menu_item),
+            ("dialog", &self.dialog),
             ("top_bar", &self.top_bar),
             ("page_bar", &self.page_bar),
             ("status_bar", &self.status_bar),
@@ -1423,6 +1529,14 @@ fn system_fonts() -> &'static [(String, &'static [u8])] {
                 out.push((format!("system-{}", path.file_name().unwrap_or_default().to_string_lossy()), bytes));
             }
         }
+        let emoji = if cfg!(target_os = "macos") {
+            Some(std::path::PathBuf::from("/System/Library/Fonts/Apple Color Emoji.ttc"))
+        } else {
+            std::env::var_os("WINDIR").map(|w| std::path::PathBuf::from(w).join("Fonts/seguiemj.ttf"))
+        };
+        if let Some(bytes) = emoji.as_deref().and_then(map_font) {
+            out.push(("system-emoji".into(), bytes));
+        }
         // Bold Chinese for headings and buttons (Windows ships it separately).
         if let Some(bytes) = std::env::var_os("WINDIR").map(|w| std::path::PathBuf::from(w).join("Fonts").join("msyhbd.ttc")).and_then(|p| map_font(&p)) {
             out.push(("system-msyhbd".into(), bytes));
@@ -1458,16 +1572,19 @@ pub fn install_fonts_for(ctx: &egui::Context, theme: Option<&Theme>) {
     // Japanese, Korean, Thai, Arabic, Hindi… show instead of empty boxes.
     let mut system: Vec<String> = Vec::new();
     let mut bold_cjk = None;
+    let mut emoji = None;
     for (name, bytes) in system_fonts() {
         fonts.font_data.insert(name.clone(), Arc::new(egui::FontData::from_static(bytes)));
         if name == "system-msyhbd" {
             bold_cjk = Some(name.clone());
+        } else if name == "system-emoji" {
+            emoji = Some(name.clone());
         } else {
             system.push(name.clone());
         }
     }
-    // egui's bundled fonts stay as fallbacks for emoji and rare scripts.
-    let mut fallbacks: Vec<String> = system;
+    // Shape Unicode emoji with the native font and keep the bundled fallback.
+    let mut fallbacks: Vec<String> = emoji.iter().cloned().chain(system).collect();
     fallbacks.extend(fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());
     // A theme's icon font goes before the built-in icons, so the icons it
     // has replace ours and the rest stay.
@@ -1485,8 +1602,32 @@ pub fn install_fonts_for(ctx: &egui::Context, theme: Option<&Theme>) {
     fonts.families.insert(medium(), family("inter-medium", false));
     fonts.families.insert(semibold(), family("inter-semibold", true));
     fonts.families.insert(bold(), family("inter-bold", true));
-    fonts.families.entry(FontFamily::Monospace).or_default().extend(icons.iter().cloned());
+    let mono = fonts.families.entry(FontFamily::Monospace).or_default();
+    let at = mono.len().min(1);
+    mono.splice(at..at, emoji);
+    mono.extend(icons);
     ctx.set_fonts(fonts);
     let key = theme.map(|t| t.font_key()).unwrap_or_default();
     ctx.data_mut(|d| d.insert_temp(egui::Id::unique("theme-fonts"), key));
+}
+
+#[cfg(test)]
+mod emoji_tests {
+    #[test]
+    fn theme_font_weights_can_render_unicode_emoji() {
+        let ctx = egui::Context::default();
+        super::install_fonts(&ctx);
+        let native = super::system_fonts().iter().any(|(name, _)| name == "system-emoji");
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for family in [egui::FontFamily::Proportional, super::semibold(), egui::FontFamily::Monospace] {
+                let font = egui::FontId::new(20.0, family);
+                assert!(ui.fonts_mut(|fonts| fonts.has_glyph(&font, '😀')));
+                let galley = ui.painter().layout_no_wrap("Hi 😀!".into(), font, egui::Color32::WHITE);
+                if native {
+                    assert!(galley.rows.iter().flat_map(|row| &row.glyphs).any(|glyph| glyph.chr == '😀' && glyph.is_color));
+                }
+            }
+        });
+        out.textures_delta.clear();
+    }
 }

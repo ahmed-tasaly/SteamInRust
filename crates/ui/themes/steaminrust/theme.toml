@@ -299,6 +299,12 @@ border = 0
 shadow = { offset = [0, 4], blur = 12, color = "#00000064" }
 normal = { fill = "raised" }
 
+[components.dialog]
+padding = [24, 24]
+radius = "large"
+border = 1
+normal = { fill = "raised", text = "text", border = "border" }
+
 [components.menu_item]
 height = 38
 padding = [20, 0]

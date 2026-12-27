@@ -581,16 +581,34 @@ impl Library {
                 }
             };
             item(ui, icons::PLAY, t!("Play"), MenuAct::Play);
-            ui.separator();
+            w::menu_line(ui, t);
+            // In the client's order: hiding and removing are under "Manage",
+            // which comes after "Add to".
+            let client = w::client_menus(t);
+            let remove = |ui: &mut Ui| {
+                if w::menu_item_tinted(ui, t, icons::TRASH, t!("Remove from library"), Some(t.danger)).clicked() {
+                    pick.set(Some(MenuAct::RemoveShortcut));
+                    ui.close();
+                }
+            };
+            let manage = |ui: &mut Ui| {
+                let r = w::submenu_item(ui, t, icons::GEAR, t!("Manage"));
+                egui::containers::menu::SubMenu::new().show(ui, &r, |ui| {
+                    ui.set_min_width(220.0);
+                    item(ui, icons::DESKTOP, t!("Add desktop shortcut"), MenuAct::Shortcut);
+                    item(ui, icons::FOLDER, t!("Browse local files"), MenuAct::Browse);
+                    item(ui, icons::IMAGE, t!("Set custom artwork…"), MenuAct::CustomArt);
+                    if client {
+                        item(ui, icons::EYE, if hid { t!("Unhide") } else { t!("Hide this game") }, MenuAct::Hide);
+                        remove(ui);
+                    }
+                });
+            };
             item(ui, icons::STAR, if fav { t!("Remove from favorites") } else { t!("Add to favorites") }, MenuAct::Favorite);
-            item(ui, icons::EYE, if hid { t!("Unhide") } else { t!("Hide this game") }, MenuAct::Hide);
-            let r = w::submenu_item(ui, t, icons::GEAR, t!("Manage"));
-            egui::containers::menu::SubMenu::new().show(ui, &r, |ui| {
-                ui.set_min_width(220.0);
-                item(ui, icons::DESKTOP, t!("Add desktop shortcut"), MenuAct::Shortcut);
-                item(ui, icons::FOLDER, t!("Browse local files"), MenuAct::Browse);
-                item(ui, icons::IMAGE, t!("Set custom artwork…"), MenuAct::CustomArt);
-            });
+            if !client {
+                item(ui, icons::EYE, if hid { t!("Unhide") } else { t!("Hide this game") }, MenuAct::Hide);
+                manage(ui);
+            }
             let r = w::submenu_item(ui, t, icons::STACK, t!("Add to collection"));
             egui::containers::menu::SubMenu::new().show(ui, &r, |ui| {
                 ui.set_min_width(220.0);
@@ -602,15 +620,17 @@ impl Library {
                     }
                 }
                 if !self.collections.is_empty() {
-                    ui.separator();
+                    w::menu_line(ui, t);
                 }
                 item(ui, icons::PLUS, t!("New collection…"), MenuAct::NewCollection);
             });
-            ui.separator();
+            if client {
+                manage(ui);
+            }
+            w::menu_line(ui, t);
             item(ui, icons::SLIDERS, t!("Properties…"), MenuAct::Properties);
-            if w::menu_item_tinted(ui, t, icons::TRASH, t!("Remove from library"), Some(t.danger)).clicked() {
-                pick.set(Some(MenuAct::RemoveShortcut));
-                ui.close();
+            if !client {
+                remove(ui);
             }
         }
         pick.get()

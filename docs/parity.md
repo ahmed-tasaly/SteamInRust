@@ -1,8 +1,7 @@
 # Steam parity
 
 How much of the official Steam desktop client SteamInRust covers, area by
-area. Last checked against the code on 28 November 2026 (v0.16.0, with the plugin API from
-[#151](https://github.com/madonchik123/SteamInRust/pull/151)).
+area. Last checked against the code on 19 December 2026 (v0.21.0).
 
 Scores: **0** not started · **0.25** started · **0.5** usable, big parts
 missing · **0.75** mostly there · **1** complete. Anything marked "opens
@@ -64,7 +63,7 @@ Steam's website" still works; it just isn't native yet.
 | Every owned game (all licenses through PICS) and installed games | Done |
 | Which systems a game runs on: a **Runs on** filter, a game-page line, and "Not available on macOS" for Windows-only games on a Mac without CrossOver or Wine | Done |
 | Steam Play on a Mac: Windows games through CrossOver or Wine, **Settings → Compatibility** (tools found, default, "all other titles") and **Properties → Compatibility** ("Force the use of a specific Steam Play compatibility tool") | Built. Big Picture too (button states, reason, Library settings). Windows-only games without a runner offer to install Wine (pinned, checksummed download) and Rosetta 2. **Screens not seen on a Mac yet** |
-| Search, filters (genre, features, Steam Deck status, installed, played), sort by name, recent, hours, size | Done |
+| Search, filters (genre, features, Steam Deck status, installed, played), sort by name, recent, hours, size | Done. The filters, **Recent games** and **Ready to play** are kept across restarts |
 | Home with recent games and shelves, game page with art, play bar, news and achievements | Done |
 | Collections, including your Steam Favorites and Hidden | Done, in step with Steam both ways. Edits made before Steam answers (or offline) are kept and sent once it does |
 | Dynamic collections | Shown with their games worked out from Steam's filters, including games added or removed by hand. Made from the library's filters (**Create Collection**) or edited here (right-click one, or its filter button), saved in Steam's own format. Only what you change is rewritten, and a save is refused if Steam's copy changed meanwhile. Filters this app can't write back exactly stay as they are: you can rename that collection, and change its filters in Steam |
@@ -73,10 +72,12 @@ Steam's website" still works; it just isn't native yet.
 | Non-Steam games: the same right-click menu as Steam games, collections, a game page with the play bar, and Steam's shortcut properties (name, target, start in, launch options, icon) | Done. Games added in Steam (`shortcuts.vdf`) show up too |
 | Custom artwork for any game, like Steam's: icon, cover, background (hero), logo with its position, and wide header, picked from files on disk | Done. Steam's own custom art in `config/grid` shows up too |
 | Install states everywhere: list row with progress, game page, right-click menu, Properties | Done |
-| Properties: general, launch options, language, updates, installed files, versions and betas (with private beta codes), DLC, Steam Cloud, Workshop, controller, privacy | Done |
+| Properties: general, launch options (including premade launch option dropdown when a game has 2+ options for this OS), language, updates, installed files, versions and betas (with private beta codes), DLC, Steam Cloud, Workshop, controller, privacy | Done |
+| Idle farming: report multiple games as played in the background without launching them, with live timers, stop-after limits, pause on launch, and optional start on launch | Done |
 | Verify files, uninstall, desktop shortcuts, browse local files (also while installing) | Done. Uninstalling also removes the game's Workshop items and unused download manifests, like Steam |
 | Move a game to another library folder (Properties → Installed files, the game's Manage menu, Settings → Storage): several games at once, space needed and free, progress with Cancel | Done. Files are copied, checked by hash, and the originals deleted only after the switch; a move cut off by a crash is finished or undone at the next start. Workshop items, the Proton prefix and shader cache move too. Tested only on made-up libraries in a temp folder, never on a real game, a second physical drive, or with Steam's own app open (it may need a restart to see the new location). Moving within one drive still copies, so it needs the free space |
 | Achievements with rarity, sorting and comparing with a friend | Done |
+| Friends on a game's page: playing now, played recently, played before, own it, have it on their wishlist, with their hours | Done, in Big Picture too |
 
 ## Downloads and installs
 
@@ -84,6 +85,9 @@ Steam's website" still works; it just isn't native yet.
 | --- | --- |
 | SteamInRust's own depot downloader (manifests, chunks, decryption, decompression) | Done |
 | Queue, pause, resume, cancel; the download survives a restart and resumes | Done. Cancelling frees the disk space it used |
+| Updates write just the changed parts into the installed files, so they need room for the changes, not for a second copy of each file (`in_place_patching`, on by default). An interrupted one continues; a cancelled one is taken back from a journal of the replaced parts (`update_journal`). Both can be turned off in the download settings | Done. Not yet tried with a real update from Steam |
+| Repair damaged files after "Verify game files" | Done. Replaces just the damaged parts |
+| Dismiss individual pending or queued entries from Download Manager | Done. Dismissal is local and persists across restarts. Restore dismissed entries from the manager. A dismissed transfer is shown when it starts; pause, cancel, and remove from queue are separate actions |
 | The right version for your system: the macOS package on a Mac, with app bundles and run permissions restored | Done |
 | On a Mac, pick the macOS or the Windows (Steam Play) version when installing, each with its download size, in both modes. An install that would download nothing (no files of that version for your account) is refused with an explanation | Done. Not yet tried on a Mac |
 | Separate network and disk speeds, and what it's doing (downloading, writing to disk, verifying) | Done |
@@ -115,6 +119,7 @@ All native, no web view.
 | Curators: the ones you follow, the most followed, a curator's page with its reviews, follow and unfollow, and "Recommended by curators you follow" on game pages | Done. **Following and unfollowing weren't tried live**, and neither was reading a real account's follows: they're covered by unit tests and the demo account |
 | Discovery feed: the queue as a feed, "New picks" for a fresh queue | Done. "New picks" wasn't tested on a real account |
 | Search suggestions while you type (picture, name, price), with the arrow keys and Enter | Done |
+| Search page like the official client's ("All Products"), in the Steam-like layout: every product Steam lists, sorting, highest price, tags to include or leave out, and Steam's own filters (types, players, features, controller, accessibility, Deck, VR, system, language), more results as you scroll | Done. Ignored, owned and wishlisted games and mature content are hidden in the app after Steam answers, so the count includes them |
 | Wishlist in your order: drag games by the handle or type a place, saved to Steam, when sorted by "Your rank" | Done. Saving wasn't tested on a real wishlist |
 | Gifts, including games you already own, with a check that Steam will deliver to the friend's region | Done |
 | Price history | Through IsThereAnyDeal, with your own free key |
@@ -127,7 +132,7 @@ All native, no web view.
 
 | | |
 | --- | --- |
-| Friends list with live status, the game being played and rich presence | Done |
+| Friends list with live status, the game being played and rich presence | Done. The status you choose is kept across restarts, for each account |
 | One-to-one chat with history, typing indicator and unread counts | Done |
 | One Friends & Chat window, like Steam's: the friends list docked on the right, the open chat beside it on the left, conversations switched inside it. It works while the main window is in the tray | Done. It replaced the friends panel, the hover preview and the friends page in Community |
 | Right-click menu: join game, view server info (live A2S query), watch game, view game info, invite to play, nickname, favorites, remove, block | Done |
@@ -145,6 +150,7 @@ All native, no web view.
 | Post a status for your friends from Friends activity, tagged with a game, like Steam's activity page | Done. Posting wasn't tried on a real account |
 | Community home with three sections: **Friends activity** (Steam's activity feed: screenshots, artwork, reviews, achievements, new games, posts), **Explore** (artwork, screenshots, broadcasts, guides, Workshop) and **Developers** (news from games you own) | Done |
 | Profiles: background (animated ones play), avatar frame, level, badges, showcases, comments (read and post), Steam's profile themes | Done. Animated avatar frames show as still pictures |
+| Profile discovery and wall permissions | Add Friends accepts a SteamID64, a Community profile URL, or `/id/<vanity>` and prioritizes exact matches. Steam shows which walls can be read and whether the signed-in viewer can post; an empty available wall is still shown |
 | On someone's profile: Add friend (or accept, cancel, remove), Message, and a More menu (copy the link, view on Steam, inventory, remove friend, block, report on Steam) | Done. Adding, removing and blocking weren't tested on a real account |
 | Edit your profile: General, Avatar (animated avatars and frames), Profile background (full screen or original size), Mini profile, Theme, Featured badge, and Steam's full Privacy page with its checkboxes | Done, with a preview before saving. The Showcase Manager isn't there yet. Saving wasn't tested on a real account |
 | Someone's games, wishlist, inventory, screenshots, artwork, videos, Workshop items and guides | Done. Other people's inventories load from Steam's community inventory endpoint (the connection's service refuses them) |
@@ -195,7 +201,7 @@ Details: [steam-compatibility.md](steam-compatibility.md).
 | --- | --- |
 | Games without anti-cheat use SteamInRust's own `steamclient` DLL, 64-bit and 32-bit | Done |
 | The same on a Mac: one `steamclient.dylib` for Apple and Intel games (Intel games run under Rosetta) | Done. Tested with Human: Fall Flat: Workshop, stats, and joining a stranger's lobby on the official client |
-| Games with VAC, Easy Anti-Cheat or BattlEye start through the official client, silently | Done. Our DLL is never used for them |
+| Games with VAC, Easy Anti-Cheat, BattlEye or Blizzard's own anti-cheat start through the official client, silently | Done. Our DLL is never used for them |
 | Steam Play on a Mac: the Windows version of a game downloads (Windows depots, recorded as `platform_override_source` like Steam), gets a Wine prefix with Steam's redistributables, and starts through the runner with our Windows `steamclient64.dll` (localhost connection to the app, same token check). Anti-cheat games never start this way | Done with Wine Devel 11.21 on an M4 Mac (macOS 27): MineSweeper Rush (32-bit) installed, started, read stats, used leaderboards and unlocked an achievement through our DLL; a Steam Cloud file written under Wine landed in the Mac's userdata folder. DirectX 10 and 11 games draw through DXVK for macOS (D3D11 through Vulkan and MoltenVK; downloaded once, pinned and checksummed, put in the prefix by first-time setup; a setting in Settings and Big Picture turns it off; CrossOver uses its own): PLA_TOON (Unreal Engine 4) went from "DX11 feature level 10.0 is required" to running with feature level 11_0 on the M4. Not tried: CrossOver, Auto-Cloud rules under Wine (unit-tested). See [steam-compatibility.md](steam-compatibility.md#1b-steam-play-on-a-mac-windows-games-through-crossover-or-wine) |
 | User, apps, achievements, stats, cloud, friends, auth tickets, encrypted app tickets | Done |
 | Lobbies (`ISteamMatchmaking`) through Steam's matchmaking service | Done |
@@ -219,8 +225,10 @@ Details: [steam-compatibility.md](steam-compatibility.md).
 | Opens over the running game with Shift+Tab, only while the game's window is in front | Done |
 | Drawn inside the game, like Steam's, so it works in exclusive full screen and the game keeps focus | Done for D3D11 and D3D12 games SteamInRust starts with its steamclient (32- and 64-bit). D3D12 tested in Knights End (Unreal, 64-bit), Grr Grr Gnomes Demo (Unity 6, 64-bit) and Mechanica (Unity 2019, 32-bit). Vulkan, OpenGL and D3D9 aren't done (no installed game without anti-cheat could test them): those games get the window overlay, which shows over windowed and borderless games only. If drawing keeps failing in a game, the overlay stops drawing there, the game carries on, and the window overlay takes over |
 | On a Mac | A window over the game that also works over full-screen games. Shift+Tab needs the Input Monitoring permission; SteamInRust explains it on first start |
-| While it's open the game gets no mouse, keyboard or controller input (window messages on any of its windows, including the pointer input Unity 6 uses, raw input, XInput) and can't hide or lock the cursor; it gets `GameOverlayActivated_t` | Done. DirectInput and Windows.Gaming.Input controllers still reach the game |
-| Open and close with a controller: the Guide (Xbox) button, like Steam; B also closes it | Done for XInput controllers. Windows' Game Bar may open on the Guide button too unless it's turned off for controllers |
+| While it's open the game gets no mouse, keyboard or controller input (window messages on any of its windows, including the pointer input Unity 6 uses, raw input, XInput, a PlayStation controller the game reads itself) and can't hide or lock the cursor; it gets `GameOverlayActivated_t` | Done. Other DirectInput and Windows.Gaming.Input controllers still reach the game |
+| Open and close with a controller: the Guide (Xbox) or PS button, like Steam; B or Circle also closes it | Done for XInput controllers, DualShock 4 and DualSense. Windows' Game Bar may open on the Guide button too unless it's turned off for controllers |
+| Use it with a controller: the D-pad goes from button to button, the left stick moves the pointer, A or Cross clicks, the right stick scrolls | Done in games that draw the overlay inside. There's no on-screen keyboard |
+| Power window: close the game, exit SteamInRust (the game first, then its Steam Cloud upload), sleep, restart or shut down the PC | Done (Windows and macOS) |
 | Game overview, achievements, friends, chat, notes, guides, discussions, hub, store page | Done, in floating windows |
 | Pin windows over the game with adjustable opacity | Done |
 | Games with anti-cheat | They start through the official client, so they get Steam's own overlay |
@@ -232,8 +240,9 @@ Details: [steam-compatibility.md](steam-compatibility.md).
 
 | | |
 | --- | --- |
-| All Steam notification types with game art or avatars, toasts | Done |
-| Tray icon with Steam's menu (drawn in the current theme), close to tray | Done |
+| All Steam notification types with game art or avatars, unread chat messages at the top of the bell dropdown, toasts | Done |
+| In-app bug & crash reporting: in-memory log ring buffer, automatic secret/SteamID/path scrubber, `steamclient.log` tail capture, panic crash recovery toast, and **Report issue** buttons on error toasts and failed launches opening a preview modal with pre-filled GitHub issue URL and log export | Done |
+| Tray icon with Steam's menu (drawn in the current theme), with the last 5 games played to start again, close to tray | Done. Non-Steam games aren't in it |
 | Pick the app icon (taskbar, window and tray) from the SteamInRust logos | Done |
 | Only one copy runs: opening it again (a shortcut, a game, a `steam://` link) hands over to the running copy, so there's never a second tray icon | Done |
 
@@ -255,12 +264,14 @@ Details: [steam-compatibility.md](steam-compatibility.md).
 
 | | |
 | --- | --- |
-| Full screen for the TV, driven by a controller, the keyboard or the mouse | Done. Open it from the menu, the top bar, the controller's Guide button or `--bigpicture` |
+| Full screen for the TV, driven by a controller, the keyboard or the mouse | Done. Open it from the menu, the top bar, the controller's Guide button or `--bigpicture`. Includes right-stick smooth scrolling, click-and-drag scrolling, and Guide/Xbox mouse chords (`Guide + Right Stick` cursor, `Guide + RB` right-click, `Guide + Start` Alt+Tab/Cmd+Tab). A DualShock 4 or DualSense works on Windows even when Windows lists no controller |
+| Menu & power options | Done: Exit Big Picture, Settings, **Power** submenu (Sleep, Restart, Shut down on Windows and macOS), Close menu, and Quit SteamInRust |
 | Home: continue playing, recently played, what's new | Done |
 | Library: cover grid with Installed and All games | Done |
-| Game page: Play, Install, Update, Pause and Resume, play time, size, achievements | Done |
+| Game page: Play, Install, Update, Pause and Resume, launch option picker (when 2+ options match this OS), play time, size, achievements, friends who play, played, own or want the game | Done |
 | Store: front page, sections, search with an on-screen keyboard (English and Russian), store pages with screenshots you can flip with the mouse wheel, wishlist | Done. Buying moves to the normal window, because Steam only takes payment on its website |
 | Downloads: progress, pause, resume, cancel, queue | Done |
 | Friends and chat | Done: **Search friends** (on-screen keyboard or a real one), a page per friend (join their game, invite to yours, profile), group chats with their rooms, and a full-screen chat for a controller, keyboard or mouse. Pick a message to reply with a quote, react, copy it, show a spoiler, load a picture or video from another site, open a picture large (Back closes it), play a video, open a link (its whole address shown first), open it in the browser or copy it, join a game or report it. Emoticons, stickers, chat effects, link cards and slash commands work, and you can send a screenshot or your trade link, or paste a picture with Ctrl+V or drop one on the window (shown before it's sent). Store, Workshop, community and profile links open inside Big Picture (their pages are read with up and down; their buttons need a mouse). Trade offers, voice rooms, inviting people and managing a group stay in the normal window |
 | Plugins | Done: a Plugins tab with the plugin pages made for Big Picture, every widget drawn for a controller (a slider moves with left and right, a text field opens the on-screen keyboard), and plugin buttons on game and friend pages |
-| Settings | Done for what you'd change from the couch: interface size, start in Big Picture, language; downloads (auto-updates, region, speed limit, schedule, connections); library (what it opens on, Steam Cloud); notifications; controller (swap A and B, repeat speed, stick sensitivity); in-game overlay and FPS counter; theme; status, account picker, close to tray and sign out; on a Mac, Steam Play (on for all Windows games, the default tool). The rest stays in the normal window because it needs typing, a file dialog or a browser: profile and privacy, security, family, wallet and purchases, Store content filters, library folders, custom colors, voice (microphone and speakers), plugins |
+| Screensaver: a bouncing logo, or a slideshow of your recent games and screenshots | Done in Big Picture: which one, after how long, and which logo are in its settings. The logo can be pictures of your own, up to 30: another one comes at every edge (choosing them needs a mouse). The sun beside your name shows it right away. The slideshow leaves out hidden games, spoiler screenshots and what your content settings hide from the store. On Windows it also shows over a game launched from Big Picture that gets no keyboard, mouse or controller input (Xbox and PlayStation controllers), which a paused game would otherwise keep on screen: drawn inside games that draw the in-game overlay, so in exclusive full screen too; for the others, anti-cheat games among them, a window on top that never takes the focus, so only over windowed and borderless games. The game's sound is off while it shows (a setting keeps it on). Other controllers aren't seen there, so playing with one may bring it up; a setting turns it off over games |
+| Settings | Done for what you'd change from the couch: interface size, start in Big Picture, screensaver, language; downloads (auto-updates, region, speed limit, schedule, connections); library (what it opens on, Steam Cloud); notifications; controller (swap A and B, repeat speed, stick sensitivity); in-game overlay and FPS counter; theme; status, account picker, close to tray and sign out; on a Mac, Steam Play (on for all Windows games, the default tool). The rest stays in the normal window because it needs typing, a file dialog or a browser: profile and privacy, security, family, wallet and purchases, Store content filters, library folders, custom colors, voice (microphone and speakers), plugins |

@@ -288,7 +288,7 @@ impl Inventory {
         let rules = ctx.state.fee_rules;
         let mut close = false;
         let mut send = None;
-        egui::Modal::new(egui::Id::unique("sell-item")).show(ui.ctx(), |ui| {
+        crate::client_look::modal(t, egui::Id::unique("sell-item")).show(ui.ctx(), |ui| {
             ui.set_width(420.0);
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::hover());
@@ -338,13 +338,13 @@ impl Inventory {
             ui.add_space(6.0);
             ui.add(egui::Label::new(w::text(t!("Steam will ask you to confirm the listing in the Steam Mobile app. Money from sales goes to your Steam Wallet."), 12.0, t.text_faint)).wrap());
             ui.add_space(12.0);
-            ui.horizontal(|ui| {
+            crate::client_look::button_row(ui, t, |ui| {
                 ui.add_enabled_ui(valid, |ui| {
-                    if w::button(ui, t, Some(icons::TAG), t!("Put up for sale"), w::Kind::Primary, w::Size::Md).clicked() {
+                    if crate::client_look::action(ui, t, Some(icons::TAG), t!("Put up for sale"), w::Kind::Primary, w::Size::Md).clicked() {
                         send = Some(Command::SellItem { app_id: d.app, context_id: d.context, asset_id: d.asset, amount: d.amount, receive });
                     }
                 });
-                if w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked() {
+                if crate::client_look::action(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked() {
                     close = true;
                 }
             });
@@ -365,9 +365,9 @@ impl Inventory {
         }
         let mut close = false;
         let friends = ctx.state.friend_list();
-        egui::Modal::new(egui::Id::unique("gift-item")).show(ui.ctx(), |ui| {
+        crate::client_look::modal(t, egui::Id::unique("gift-item")).show(ui.ctx(), |ui| {
             ui.set_width(380.0);
-            ui.label(w::text_bold(t!("Gift to a friend"), 18.0, t.text));
+            crate::client_look::title(ui, t, w::text_bold(t!("Gift to a friend"), 18.0, t.text));
             ui.add(egui::Label::new(w::text(t!("Pick a friend. You'll see a trade offer with this item in it before anything is sent."), 12.5, t.text_dim)).wrap());
             ui.add_space(8.0);
             egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
@@ -392,7 +392,7 @@ impl Inventory {
                 }
             });
             ui.add_space(8.0);
-            if w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Sm).clicked() {
+            if crate::client_look::action(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Sm).clicked() {
                 close = true;
             }
         });

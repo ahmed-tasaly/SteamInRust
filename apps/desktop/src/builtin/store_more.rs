@@ -516,7 +516,7 @@ impl Store {
             }
             if names.len() > shown {
                 let more = w::tag(ui, t, "+", None, w::TagState::Plain).on_hover_text(t!("More tags"));
-                egui::Popup::from_toggle_button_response(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(320.0).show(|ui| {
+                egui::Popup::from_toggle_button_response(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(320.0).show(|ui| { w::menu_panel(ui, t, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(t.spacing.xs, t.spacing.xs);
                         for (tag, name) in names.iter().skip(shown) {
@@ -525,6 +525,7 @@ impl Store {
                             }
                         }
                     });
+});
                 });
             }
             // Like Steam: a demo to try, on the game's page.
@@ -990,15 +991,16 @@ impl Store {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = t.dense(40.0);
                     let all = w::icon_box(ui, t, icons::TRASH, t!("Remove everything from the cart"), false);
-                    egui::Popup::from_toggle_button_response(&all).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(260.0).show(|ui| {
+                    egui::Popup::from_toggle_button_response(&all).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(260.0).show(|ui| { w::menu_panel(ui, t, |ui| {
                         ui.label(w::body_m(t, t!("Remove all {n} items from your cart?", n = lines.len()), t.text));
                         ui.add_space(t.spacing.sm);
-                        if w::button(ui, t, Some(icons::TRASH), t!("Remove all"), w::Kind::Danger, w::Size::Sm).clicked() {
+                        if crate::client_look::action(ui, t, Some(icons::TRASH), t!("Remove all"), w::Kind::Danger, w::Size::Sm).clicked() {
                             for l in lines {
                                 ctx.send(Command::CartRemove { line_item_id: l.line_item_id });
                             }
                             ui.close();
                         }
+});
                     });
                     if let Some(total) = sum_prices(lines.iter().map(|l| l.price.as_str())) {
                         ui.label(w::styled(total, t.typography.price, t.price));
@@ -1114,7 +1116,7 @@ impl Store {
         let screen = ui.ctx().content_rect();
         let width = (screen.width() - 2.0 * t.dense(48.0)).clamp(320.0, t.dense(720.0));
         let list_h = (screen.height() - t.dense(300.0)).clamp(120.0, t.dense(420.0));
-        egui::Modal::new(egui::Id::unique("cart-popup")).show(ui.ctx(), |ui| {
+        crate::client_look::modal(t, egui::Id::unique("cart-popup")).show(ui.ctx(), |ui| {
             ui.set_width(width);
             ui.horizontal(|ui| {
                 ui.label(w::heading_m(t, t!("Added to your cart!"), t.text));
@@ -1143,12 +1145,12 @@ impl Store {
                 }
             });
             ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if w::button(ui, t, None, t!("Continue shopping"), w::Kind::Secondary, w::Size::Md).clicked() {
+            crate::client_look::button_row(ui, t, |ui| {
+                if crate::client_look::action(ui, t, None, t!("Continue shopping"), w::Kind::Secondary, w::Size::Md).clicked() {
                     close = true;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if w::button(ui, t, Some(icons::CART), &t!("View my cart ({n})", n = all.len()), w::Kind::Primary, w::Size::Md).clicked() {
+                    if crate::client_look::action(ui, t, Some(icons::CART), &t!("View my cart ({n})", n = all.len()), w::Kind::Primary, w::Size::Md).clicked() {
                         close = true;
                         self.open(View::Cart);
                     }
@@ -1189,9 +1191,9 @@ impl Store {
         let Some(g) = &mut self.gift else { return };
         let mut close = false;
         let mut send = None;
-        egui::Modal::new(egui::Id::unique(("gift", g.package))).show(ui.ctx(), |ui| {
+        crate::client_look::modal(t, egui::Id::unique(("gift", g.package))).show(ui.ctx(), |ui| {
             ui.set_width(440.0);
-            ui.label(w::text_bold(t!("Buy {name} as a gift", name = g.name), 19.0, t.text));
+            crate::client_look::title(ui, t, w::text_bold(t!("Buy {name} as a gift", name = g.name), 19.0, t.text));
             ui.label(w::text(t!("Pick a friend. The gift goes into your cart and is delivered after checkout."), 13.0, t.text_dim));
             ui.add_space(8.0);
             w::search(ui, t, &mut g.search, &t!("Search friends"), ui.available_width());
@@ -1245,12 +1247,12 @@ impl Store {
                 ui.label(w::text(t!("Steam blocks gifts when the game is more than about 10% cheaper in the friend's region (base prices, converted)."), 11.5, t.text_faint));
             }
             ui.add_space(10.0);
-            ui.horizontal(|ui| {
+            crate::client_look::button_row(ui, t, |ui| {
                 let ok = if g.line.is_some() { t!("Give it to them") } else { t!("Add gift to cart") };
-                if ui.add_enabled_ui(g.to.is_some(), |ui| w::button(ui, t, Some(icons::CART), ok, w::Kind::Primary, w::Size::Md)).inner.clicked() {
+                if ui.add_enabled_ui(g.to.is_some(), |ui| crate::client_look::action(ui, t, Some(icons::CART), ok, w::Kind::Primary, w::Size::Md)).inner.clicked() {
                     send = g.to.map(|to| (g.package, to));
                 }
-                if w::button(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md).clicked() {
+                if crate::client_look::action(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md).clicked() {
                     close = true;
                 }
             });

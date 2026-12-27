@@ -43,6 +43,9 @@ pub enum FileState {
     Finished,
     /// Some chunks (by index in the file's chunk list) are in the `.sirpart`.
     Partial(Bits),
+    /// The installed file is being patched in place, and has these chunks of
+    /// the new version. See [`crate::patch`].
+    Patching(Bits),
 }
 
 /// A fixed-size set of chunk indices.
@@ -115,14 +118,14 @@ impl Record {
         for line in lines {
             let mut parts = line.split(' ');
             let Some(fp) = parts.next().and_then(parse_fp) else { continue };
-            let state = match (parts.next(), parts.next(), parts.next()) {
-                (Some("done"), None, None) => FileState::Finished,
-                (Some(n), Some(bits), None) => match n.parse().ok().and_then(|n| Bits::from_hex(n, bits)) {
-                    Some(b) => FileState::Partial(b),
-                    None => continue,
-                },
-                _ => continue,
+            let bits = |n: &str, bits: &str| n.parse().ok().and_then(|n| Bits::from_hex(n, bits));
+            let state = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                (Some("done"), None, None, None) => Some(FileState::Finished),
+                (Some("patch"), Some(n), Some(b), None) => bits(n, b).map(FileState::Patching),
+                (Some(n), Some(b), None, None) => bits(n, b).map(FileState::Partial),
+                _ => None,
             };
+            let Some(state) = state else { continue };
             files.insert(fp, state);
         }
         Record { files }
@@ -138,6 +141,8 @@ impl Record {
             match state {
                 FileState::Finished => out.push_str(" done"),
                 FileState::Partial(b) => out.push_str(&format!(" {} {}", b.len(), b.to_hex())),
+                // A version that can't patch in place ignores this line.
+                FileState::Patching(b) => out.push_str(&format!(" patch {} {}", b.len(), b.to_hex())),
             }
             out.push('\n');
         }
@@ -154,7 +159,30 @@ impl Record {
             f.write_all(self.to_text().as_bytes())?;
             f.sync_all()?;
         }
-        fs::rename(&tmp, &path)
+        fs::rename(&tmp, &path)?;
+        // The new name has to last through a power cut as well.
+        #[cfg(windows)]
+        if let Ok(f) = fs::OpenOptions::new().write(true).open(&path) {
+            f.sync_all()?;
+        }
+        sync_dir(dir)
+    }
+
+    /// Whether installed files are being patched in place.
+    pub fn is_patching(&self) -> bool {
+        self.files.values().any(|s| matches!(s, FileState::Patching(_)))
+    }
+
+    /// The unfinished files were deleted: forget them, but not the installed
+    /// files that are half patched.
+    pub fn forget_parts(dir: &Path) {
+        let mut r = Record::load(dir);
+        r.files.retain(|_, s| matches!(s, FileState::Patching(_)));
+        if r.files.is_empty() {
+            Record::remove(dir);
+        } else if let Err(e) = r.save(dir) {
+            tracing::warn!("couldn't save download progress: {e}");
+        }
     }
 
     pub fn remove(dir: &Path) {
@@ -164,7 +192,7 @@ impl Record {
 
     pub fn mark_chunk(&mut self, fp: Fingerprint, chunks: usize, index: usize) {
         let state = self.files.entry(fp).or_insert_with(|| FileState::Partial(Bits::new(chunks)));
-        if let FileState::Partial(b) = state {
+        if let FileState::Partial(b) | FileState::Patching(b) = state {
             b.set(index);
         }
     }
@@ -172,6 +200,13 @@ impl Record {
     pub fn mark_finished(&mut self, fp: Fingerprint) {
         self.files.insert(fp, FileState::Finished);
     }
+}
+
+/// Make renamed and deleted files in `dir` last through a power cut.
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    // Windows can't flush a folder. NTFS logs such changes in order, so a
+    // later one never lasts without this one.
+    if cfg!(windows) { Ok(()) } else { fs::File::open(dir)?.sync_all() }
 }
 
 fn hex(b: &[u8]) -> String {
@@ -216,6 +251,10 @@ mod tests {
             r.mark_chunk(a, 130, i);
         }
         r.mark_finished(b);
+        assert!(!r.is_patching());
+        r.files.insert([5; 20], FileState::Patching(Bits::new(70)));
+        r.mark_chunk([5; 20], 70, 69);
+        assert!(r.is_patching());
         let back = Record::parse(&r.to_text());
         assert_eq!(back, r);
         let FileState::Partial(bits) = &back.files[&a] else { panic!() };

@@ -612,7 +612,7 @@ impl CommunityHome {
         let r = w::dropdown(ui, t, &label, 180.0);
         egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(280.0).show(|ui| {
             let width = ui.available_width();
-            w::search(ui, t, &mut self.status.game_search, t!("Find a game"), width);
+            w::menu_panel(ui, t, |ui| w::search(ui, t, &mut self.status.game_search, t!("Find a game"), ui.available_width().min(width)));
             ui.add_space(t.spacing.xs);
             if w::menu_item(ui, t, icons::X, t!("No game")).clicked() {
                 self.status.game = None;

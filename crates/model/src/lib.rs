@@ -20,6 +20,12 @@ pub struct InstalledGame {
     /// Bytes downloaded by the last update (from Steam's appmanifest).
     #[serde(default)]
     pub last_update_bytes: Option<u64>,
+    /// When the waiting update is due (Unix seconds) and how much it
+    /// downloads, from Steam's appmanifest.
+    #[serde(default)]
+    pub update_at: Option<u64>,
+    #[serde(default)]
+    pub update_bytes: Option<u64>,
     /// Unix seconds, from the account's localconfig.
     pub last_played: Option<u64>,
     /// Total minutes played, from the account's localconfig.
@@ -39,7 +45,8 @@ impl InstallState {
     /// Decode the `StateFlags` bitfield from an app manifest.
     pub fn from_flags(flags: u64) -> Self {
         const FULLY_INSTALLED: u64 = 4;
-        const UPDATE_REQUIRED: u64 = 2;
+        // Or its files are known to be damaged, which an update mends.
+        const UPDATE_REQUIRED: u64 = 2 | 128;
         const DOWNLOADING: u64 = 1 << 20;
         if flags & DOWNLOADING != 0 {
             Self::Downloading
@@ -133,6 +140,14 @@ pub struct OwnedApp {
     /// The subscription app this game comes with, like EA Play (0 = none).
     #[serde(default)]
     pub master_sub: u32,
+    /// Only in the package every Steam account has (demos, free games and
+    /// tools like Half-Life 2: Demo or Dota 2): Steam leaves these out of
+    /// the library, tools aside.
+    #[serde(default)]
+    pub everyone: bool,
+    /// When it came to the account (Unix seconds, 0 = not known).
+    #[serde(default)]
+    pub added: u64,
     /// Systems the game runs on (`common/oslist`, e.g. "windows,macos");
     /// empty when app info doesn't say.
     #[serde(default)]
@@ -380,6 +395,12 @@ pub enum DownloadPhase {
 impl OwnedApp {
     pub fn is_dlc(&self) -> bool {
         self.kind == "dlc"
+    }
+
+    /// Steam lists it among your games: not DLC, and not one of the demos
+    /// and free games every account has (those show once installed).
+    pub fn listed(&self) -> bool {
+        !self.is_dlc() && (!self.everyone || self.kind == "tool")
     }
 
     /// Steam's tools (Proton, the Steam Linux Runtime, redistributables,
@@ -1056,11 +1077,13 @@ pub struct QuickInvite {
     pub expires: u32,
 }
 
-/// A page of profiles found by name.
+/// An exact identifier match and/or a page of display-name matches.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UserSearch {
     pub text: String,
     pub page: u32,
+    #[serde(default)]
+    pub exact: Option<FoundUser>,
     /// Matches in all, across pages (Steam shows 20 a page).
     pub total: u32,
     pub users: Vec<FoundUser>,
@@ -1752,6 +1775,25 @@ pub struct Achievement {
     pub global_percent: f32,
 }
 
+/// How much a friend has played a game.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FriendPlay {
+    pub steam_id: SteamId,
+    /// In the past two weeks.
+    pub recent_minutes: u64,
+    pub total_minutes: u64,
+}
+
+/// Your friends and a game, in Steam's own lists.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FriendsPlay {
+    pub in_game: Vec<FriendPlay>,
+    pub recent: Vec<FriendPlay>,
+    pub before: Vec<FriendPlay>,
+    pub own: Vec<FriendPlay>,
+    pub wishlist: Vec<FriendPlay>,
+}
+
 /// A game on someone's profile, with their playtime.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlayerGame {
@@ -2085,9 +2127,9 @@ pub mod chat {
             if !starts_word {
                 continue;
             }
-            return Some(match v.strip_prefix('"') {
-                Some(q) => q.split('"').next().unwrap_or("").to_string(),
-                None => v.split(char::is_whitespace).next().unwrap_or("").to_string(),
+            return Some(match v.strip_prefix('"').map(|q| ('"', q)).or_else(|| v.strip_prefix('\'').map(|q| ('\'', q))) {
+                Some((quote, q)) => q.split(quote).next().unwrap_or("").to_string(),
+                None => v.split(char::is_whitespace).next().unwrap_or("").trim_end_matches('/').to_string(),
             });
         }
         None
@@ -2306,10 +2348,11 @@ pub mod chat {
         let inner_text = || unescape(inner).trim().to_string();
         match name {
             "emoticon" => {
-                let n = inner_text();
-                let n = n.trim_matches(':').to_string();
-                if !n.is_empty() {
-                    out.push(Part::Emoticon(n));
+                let text = inner_text();
+                if let Some(name) = emoticon_name(&text) {
+                    out.push(Part::Emoticon(name.to_string()));
+                } else {
+                    out.push(Part::Text(text));
                 }
             }
             "sticker" => {
@@ -2419,27 +2462,36 @@ pub mod chat {
         }
     }
 
-    /// The first `:name:` in `s`: where, how long, and the name. Names are
-    /// letters, digits and `_`, with at least one letter (so times like
-    /// 12:30:45 stay text).
+    /// Steam's chat also uses U+02D0 instead of ASCII colons. Bare ASCII
+    /// numeric codes are ambiguous with times; explicit Steam markup isn't.
     fn emoticon_at(s: &str) -> Option<(usize, usize, String)> {
-        let b = s.as_bytes();
-        let mut i = 0;
-        while i < b.len() {
-            if b[i] == b':' {
-                let mut j = i + 1;
-                while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
-                    j += 1;
-                }
-                if j < b.len() && b[j] == b':' && j - i > 2 && b[i + 1..j].iter().any(|c| c.is_ascii_alphabetic()) {
-                    return Some((i, j + 1 - i, s[i + 1..j].to_string()));
-                }
-                i = j.max(i + 1);
-            } else {
-                i += 1;
+        for (at, open) in s.match_indices([':', 'ː']) {
+            let tail = &s[at + open.len()..];
+            let end = tail.bytes().take_while(|&c| emote_char(c)).count();
+            let Some(close) = tail[end..].chars().next().filter(|c| matches!(c, ':' | 'ː')) else { continue };
+            let name = &tail[..end];
+            if emoticon_name(name).is_some() && (open == "ː" || close == 'ː' || !name.bytes().all(|c| c.is_ascii_digit())) {
+                return Some((at, open.len() + end + close.len_utf8(), name.to_string()));
             }
         }
         None
+    }
+
+    fn emote_char(c: u8) -> bool {
+        c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')
+    }
+
+    /// A safe Steam Economy asset name, optionally wrapped in Steam colons.
+    pub fn emoticon_name(code: &str) -> Option<&str> {
+        let name = code.trim_matches([':', 'ː']);
+        (!name.is_empty() && name.len() <= 128 && name.bytes().all(emote_char)).then_some(name)
+    }
+
+    /// A safe Steam Economy sticker name (rejects traversal and URL syntax).
+    pub fn sticker_name(raw: &str) -> Option<&str> {
+        let name = raw.trim();
+        let ok_char = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.');
+        (!name.is_empty() && name.len() <= 128 && !name.contains("..") && name.bytes().all(ok_char)).then_some(name)
     }
 
     fn merge(parts: Vec<Part>) -> Vec<Part> {
@@ -2474,12 +2526,22 @@ pub mod chat {
 
     const ECONOMY: &str = "https://community.akamai.steamstatic.com/economy";
 
-    /// An emoticon's picture (small, or the large one).
-    pub fn emoticon_url(name: &str, large: bool) -> String {
-        format!("{ECONOMY}/{}/{}", if large { "emoticonlarge" } else { "emoticon" }, name.trim_matches(':'))
+    /// Steam's name-based Economy assets. Some older emoticons only have a
+    /// regular asset; Fastly is Steam Community's alternate CDN.
+    pub fn emoticon_urls(code: &str, large: bool) -> impl Iterator<Item = String> + '_ {
+        let paths: &[&str] = if large { &["emoticonlarge", "emoticon"] } else { &["emoticon"] };
+        emoticon_name(code).into_iter().flat_map(move |name| {
+            [ECONOMY, "https://community.fastly.steamstatic.com/economy"].into_iter().flat_map(move |base| paths.iter().map(move |path| format!("{base}/{path}/{name}")))
+        })
     }
     pub fn sticker_url(name: &str) -> String {
         format!("{ECONOMY}/sticker/{name}")
+    }
+    /// Steam's name-based sticker assets across Akamai and Fastly CDNs.
+    pub fn sticker_urls(name: &str) -> impl Iterator<Item = String> + '_ {
+        sticker_name(name).into_iter().flat_map(|name| {
+            [ECONOMY, "https://community.fastly.steamstatic.com/economy"].into_iter().map(move |base| format!("{base}/sticker/{name}"))
+        })
     }
     pub fn effect_url(name: &str) -> String {
         format!("{ECONOMY}/roomeffect/{name}")
@@ -2500,11 +2562,8 @@ pub mod chat {
                     rest = &rest[at + len..];
                 }
                 Some((at, len, _)) => {
-                    // Not one of yours: keep it as text, but look again
-                    // from its closing colon (it may open the next one).
-                    let keep = at + len - 1;
-                    out.push_str(&escape(&rest[..keep]));
-                    rest = &rest[keep..];
+                    out.push_str(&escape(&rest[..at + len]));
+                    rest = &rest[at + len..];
                 }
                 None => {
                     out.push_str(&escape(rest));
@@ -2607,6 +2666,21 @@ pub mod chat {
         }
 
         #[test]
+        fn steam_emoticons_preserve_unicode_and_mixed_text() {
+            use Part::*;
+            assert_eq!(rich("👩🏽‍💻  ːthehorseː\n:ab-1: [emoticon]42[/emoticon] :unknown: 12:30:45"), vec![
+                Text("👩🏽‍💻  ".into()), Emoticon("thehorse".into()), Text("\n".into()),
+                Emoticon("ab-1".into()), Text(" ".into()), Emoticon("42".into()), Text(" ".into()),
+                Emoticon("unknown".into()), Text(" 12:30:45".into()),
+            ]);
+            assert_eq!(rich("[code]:thehorse: 😀[/code]"), vec![Code(":thehorse: 😀".into())]);
+            assert_eq!(rich("[emoticon]../unsafe[/emoticon]"), vec![Text("../unsafe".into())]);
+            assert_eq!(emoticon_urls("../unsafe", true).count(), 0);
+            assert!(emoticon_urls("ːthehorseː", true).nth(1).unwrap().ends_with("/emoticon/thehorse"));
+            assert_eq!(compose("😀 ːthehorseː", |name| name == "thehorse"), "😀 [emoticon]thehorse[/emoticon]");
+        }
+
+        #[test]
         fn composing() {
             let owned = |n: &str| n == "steamhappy";
             assert_eq!(compose("hi :steamhappy: [b]x[/b]", owned), r"hi [emoticon]steamhappy[/emoticon] \[b]x\[/b]");
@@ -2695,10 +2769,13 @@ pub mod art {
         }
     }
 
+    fn known(id: AppId, file: &str) -> Option<String> {
+        PATHS.read().ok()?.as_ref()?.get(&(id, file.to_string())).cloned()
+    }
+
     /// The newer address when app info gave one, else the classic one.
     fn url(id: AppId, file: &str) -> String {
-        let known = PATHS.read().ok().and_then(|m| m.as_ref()?.get(&(id, file.to_string())).cloned());
-        match known {
+        match known(id, file) {
             Some(path) => format!("{ASSETS}/{id}/{path}"),
             None => format!("{CDN}/{id}/{file}"),
         }
@@ -2708,7 +2785,9 @@ pub mod art {
         url(id, "header.jpg")
     }
     pub fn capsule(id: AppId) -> String {
-        url(id, "library_600x900.jpg")
+        // The newest games' covers have another name.
+        let file = if known(id, "library_600x900.jpg").is_none() && known(id, "library_capsule.jpg").is_some() { "library_capsule.jpg" } else { "library_600x900.jpg" };
+        url(id, file)
     }
     pub fn hero(id: AppId) -> String {
         url(id, "library_hero.jpg")

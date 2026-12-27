@@ -91,7 +91,7 @@ struct Seen {
 }
 
 #[derive(Clone)]
-enum Did {
+pub(crate) enum Did {
     CameOnline,
     WentOffline,
     Playing(String),
@@ -110,6 +110,10 @@ pub struct FriendsWindow {
     wide: bool,
     /// Bring the window to the front next frame.
     focus: bool,
+    /// Previous frame's `open` state, to send `Visible` only on transitions.
+    prev_open: bool,
+    /// Actions queued by the deferred Friends viewport for the main window.
+    pending: Vec<Action>,
     /// The "New group chat" dialog, while open.
     new_group: Option<NewGroup>,
 }
@@ -173,9 +177,10 @@ impl FriendsWindow {
     }
 
     /// Note what friends started doing (from a persona update, before it's
-    /// applied) for the Activity tab.
-    pub fn note_personas(&mut self, state: &client::State, list: &[Persona]) {
+    /// applied) for the Activity tab, and return those transitions for pop-ups.
+    pub(crate) fn note_personas(&mut self, state: &client::State, list: &[Persona]) -> Vec<(SteamId, Did)> {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let mut events = Vec::new();
         for p in list {
             if state.friends.get(&p.steam_id) != Some(&model::Relationship::Friend) {
                 continue;
@@ -194,11 +199,13 @@ impl FriendsWindow {
                 None
             };
             if let Some(what) = what {
+                events.push((p.steam_id, what.clone()));
                 self.seen.push(Seen { time: now, who: p.steam_id, what });
             }
         }
         let extra = self.seen.len().saturating_sub(200);
         self.seen.drain(..extra);
+        events
     }
 }
 
@@ -213,22 +220,31 @@ fn size_flag() -> Option<[f32; 2]> {
 const PANE_WIDTH: f32 = 560.0;
 
 pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
+    actions.append(&mut app.friends_window.pending);
     pending(app);
-    if !app.friends_window.open {
-        return;
-    }
+    let open = app.friends_window.open;
     let t = app.prefs.theme.clone();
     let id = egui::ViewportId::from_hash_of("friends-window");
+    let exists = ctx.input(|i| i.raw.viewports.contains_key(&id));
+    // Keep the viewport alive hidden (like tray.rs) so Tray > Friends works
+    // while the main window is hidden without hitting eframe 0.37's
+    // hidden-root immediate-viewport panic (#288). Using a deferred viewport
+    // avoids repainting the hidden Friends window on every parent frame (#296).
+    if !open && !exists && app.hidden {
+        return;
+    }
     let list_w = t.layout.friends_width;
     let pane_w = t.dense(PANE_WIDTH);
     let has_pane = app.friends_window.convs.open.is_some();
     let width = list_w + if has_pane { pane_w } else { 0.0 };
     // Our own title bar, like the main window (no Windows frame).
     let mut builder = egui::ViewportBuilder::default()
+        .with_transparent(false)
         .with_title(t!("Friends & Chat"))
         .with_inner_size(size_flag().unwrap_or([width, 720.0]))
         .with_min_inner_size([if has_pane { list_w + t.dense(360.0) } else { list_w }, 420.0])
         .with_decorations(crate::chrome::system_frame())
+        .with_visible(open && !crate::app::offscreen())
         .with_icon(crate::window_icon::icon_data(app.prefs.tray_icon, 64));
     // A preview copy keeps it off the screen too, beside the main window.
     if crate::app::offscreen() {
@@ -236,13 +252,53 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
         // for a moment before it moves; it's shown once it's off the screen.
         builder = builder.with_position([crate::app::OFFSCREEN_POS[0] + 4000.0, crate::app::OFFSCREEN_POS[1]]).with_visible(false);
     }
-    if !app.can_open_window(ctx, id) {
+    if open && !app.can_open_window(ctx, id) {
         return;
     }
-    if std::mem::take(&mut app.friends_window.focus) && !crate::app::offscreen() {
+    if exists && open != app.friends_window.prev_open && !crate::app::offscreen() {
+        ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Visible(open));
+    }
+    app.friends_window.prev_open = open;
+    if open && std::mem::take(&mut app.friends_window.focus) && !crate::app::offscreen() {
         ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
     }
-    ctx.show_viewport_immediate(id, builder, |ui, _| {
+    // Without native windows fall back to skipping while closed.
+    if ctx.embed_viewports() {
+        return;
+    }
+    // Only register/run the deferred viewport when open or creating it for the
+    // first time hidden (when hidden, skip GL painting on every parent repaint).
+    if !open && exists {
+        return;
+    }
+    struct AppPtr(*mut SteamApp);
+    // SAFETY: only used on the UI thread (deferred viewport callbacks run on
+    // the UI thread outside `App::ui`, matching `overlay::keep_ticking`).
+    unsafe impl Send for AppPtr {}
+    unsafe impl Sync for AppPtr {}
+    impl AppPtr {
+        fn get(&self) -> *mut SteamApp {
+            self.0
+        }
+    }
+    let app_ptr = AppPtr(app);
+    ctx.show_viewport_deferred(id, builder, move |ui, _| {
+        let app = unsafe { &mut *app_ptr.get() };
+        let mut actions = Vec::new();
+        if ui.input(|i| i.viewport().close_requested()) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            app.friends_window.open = false;
+            app.friends_window.prev_open = false;
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            return;
+        }
+        if !app.friends_window.open {
+            return;
+        }
+        let t = app.prefs.theme.clone();
+        let list_w = t.layout.friends_width;
+        let pane_w = t.dense(PANE_WIDTH);
+        let has_pane = app.friends_window.convs.open.is_some();
         if crate::app::offscreen() {
             match ui.input(|i| i.viewport().outer_rect) {
                 Some(r) if r.right() < -1000.0 => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(true)),
@@ -251,9 +307,6 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
                     ui.ctx().request_repaint();
                 }
             }
-        }
-        if ui.input(|i| i.viewport().close_requested()) {
-            app.friends_window.open = false;
         }
         let side = t.layout.friends_side;
         // With the list on the right, the window grows (and shrinks) on its
@@ -270,7 +323,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
             Side::Left => egui::Panel::left("fw-list"),
             Side::Right => egui::Panel::right("fw-list"),
         };
-        panel.exact_size(list_w).resizable(false).frame(egui::Frame::new()).show(ui, |ui| list(app, ui, &t, actions));
+        panel.exact_size(list_w).resizable(false).frame(egui::Frame::new()).show(ui, |ui| list(app, ui, &t, &mut actions));
         egui::CentralPanel::default().frame(egui::Frame::new().fill(t.bg)).show(ui, |ui| {
             // Nothing on the chat side may draw over the friends list.
             let clip = ui.max_rect().intersect(ui.clip_rect());
@@ -279,7 +332,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
                 // The window buttons sit over the tabs when the conversation
                 // side is the right one.
                 let reserve = if side == Side::Left && !crate::chrome::system_frame() { 3.0 * 46.0 } else { 0.0 };
-                pane(app, ui, actions, reserve);
+                pane(app, ui, &mut actions, reserve);
             } else {
                 // Widened by hand with nothing open.
                 crate::chrome::drag_area(ui, ui.max_rect(), true);
@@ -296,6 +349,10 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
         crate::chrome::border(&ctx, &t);
         crate::shell::friend_dialogs(app, &ctx);
         new_group_dialog(app, &ctx, &t);
+        if !actions.is_empty() {
+            app.friends_window.pending.extend(actions);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
     });
 }
 
@@ -304,9 +361,9 @@ fn new_group_dialog(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
     let Some(mut ng) = app.friends_window.new_group.take() else { return };
     let mut keep = true;
     let width = (ctx.content_rect().width() - 64.0).clamp(240.0, 400.0);
-    egui::Modal::new(egui::Id::unique("new-group-chat")).show(ctx, |ui| {
+    crate::client_look::modal(t, egui::Id::unique("new-group-chat")).show(ctx, |ui| {
         ui.set_width(width);
-        ui.label(w::heading_s(t, t!("New group chat"), t.text));
+        crate::client_look::title(ui, t, w::heading_s(t, t!("New group chat"), t.text));
         ui.add_space(t.spacing.sm);
         ui.add(egui::TextEdit::singleline(&mut ng.name).hint_text(t!("Name (optional)")).desired_width(f32::INFINITY));
         ui.add_space(t.spacing.sm);
@@ -329,14 +386,14 @@ fn new_group_dialog(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
             }
         });
         ui.add_space(t.spacing.md);
-        ui.horizontal(|ui| {
+        crate::client_look::button_row(ui, t, |ui| {
             ui.add_enabled_ui(!ng.invited.is_empty(), |ui| {
-                if w::button(ui, t, Some(icons::CHATS), t!("Make the group chat"), w::Kind::Primary, w::Size::Sm).clicked() {
+                if crate::client_look::action(ui, t, Some(icons::CHATS), t!("Make the group chat"), w::Kind::Primary, w::Size::Sm).clicked() {
                     app.client.send(Command::CreateChatGroup { name: ng.name.trim().to_string(), partner: None, invitees: ng.invited.clone() });
                     keep = false;
                 }
             });
-            if w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Sm).clicked() {
+            if crate::client_look::action(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Sm).clicked() {
                 keep = false;
             }
         });
@@ -496,10 +553,14 @@ fn status_menu(app: &mut SteamApp, ui: &mut Ui, t: &Theme, me: &Persona) {
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t!("Change your status"));
     egui::Popup::menu(&resp).width(t.dense(200.0)).show(|ui| {
         for s in PersonaState::SELECTABLE {
-            let r = w::menu_item(ui, t, "", &i18n::tr_dyn(s.label()));
-            let c = status_color(t, &Persona { state: s, ..Default::default() });
-            let pad = t.padding_of(&t.components.menu_item).x;
-            crate::shell::status_mark(ui.painter(), pos2(r.rect.left() + pad, r.rect.center().y), 5.0, s, c);
+            // The client ticks the chosen one instead of drawing marks.
+            let client = w::client_menus(t);
+            let r = w::menu_item(ui, t, if client && s == me.state { icons::CHECK } else { "" }, &i18n::tr_dyn(s.label()));
+            if !client {
+                let c = status_color(t, &Persona { state: s, ..Default::default() });
+                let pad = t.padding_of(&t.components.menu_item).x;
+                crate::shell::status_mark(ui.painter(), pos2(r.rect.left() + pad, r.rect.center().y), 5.0, s, c);
+            }
             if r.clicked() {
                 app.client.send(Command::SetPersonaState(s));
             }
@@ -507,8 +568,8 @@ fn status_menu(app: &mut SteamApp, ui: &mut Ui, t: &Theme, me: &Persona) {
     });
 }
 
-/// The Friends tab: search, then Favorites, In game, Online and Offline,
-/// then group chats.
+/// The Friends tab: search, then Unread messages, Favorites, In game, Online
+/// and Offline, then group chats.
 fn friends(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>) {
     let width = ui.available_width();
     w::search(ui, t, &mut app.friend_filter, t!("Search friends"), width);
@@ -523,12 +584,15 @@ fn friends(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
             || p.game_name.as_deref().unwrap_or_default().to_lowercase().contains(&filter)
             || p.game_app_id.and_then(|id| app.state.app_name(id)).is_some_and(|g| g.to_lowercase().contains(&filter))
     };
+    let unread_of = |p: &Persona| app.state.unread.get(&p.steam_id).copied().unwrap_or(0);
     let favs = app.prefs.favorite_friends.clone();
     let fav = |p: &&Persona| favs.contains(&p.steam_id);
-    let favorites: Vec<Persona> = list.iter().filter(ok).filter(fav).cloned().collect();
-    let in_game: Vec<Persona> = list.iter().filter(ok).filter(|p| !fav(p) && p.in_game()).cloned().collect();
-    let online: Vec<Persona> = list.iter().filter(ok).filter(|p| !fav(p) && !p.in_game() && p.state != PersonaState::Offline).cloned().collect();
-    let offline: Vec<Persona> = list.iter().filter(ok).filter(|p| !fav(p) && p.state == PersonaState::Offline).cloned().collect();
+    let mut unread_group: Vec<Persona> = list.iter().filter(ok).filter(|p| unread_of(p) > 0).cloned().collect();
+    unread_group.sort_by(|a, b| unread_of(b).cmp(&unread_of(a)).then_with(|| a.display_name().to_lowercase().cmp(&b.display_name().to_lowercase())));
+    let favorites: Vec<Persona> = list.iter().filter(ok).filter(|p| unread_of(p) == 0 && fav(p)).cloned().collect();
+    let in_game: Vec<Persona> = list.iter().filter(ok).filter(|p| unread_of(p) == 0 && !fav(p) && p.in_game()).cloned().collect();
+    let online: Vec<Persona> = list.iter().filter(ok).filter(|p| unread_of(p) == 0 && !fav(p) && !p.in_game() && p.state != PersonaState::Offline).cloned().collect();
+    let offline: Vec<Persona> = list.iter().filter(ok).filter(|p| unread_of(p) == 0 && !fav(p) && p.state == PersonaState::Offline).cloned().collect();
     let selected = match app.friends_window.convs.open {
         Some(Pane::Chat(id)) => Some(id),
         _ => None,
@@ -543,10 +607,16 @@ fn friends(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
         ui.add_space(t.spacing.sm);
         if list.is_empty() {
             ui.label(w::body_m(t, t!("Loading friends…"), t.text_faint));
-        } else if favorites.len() + in_game.len() + online.len() + offline.len() == 0 {
+        } else if unread_group.len() + favorites.len() + in_game.len() + online.len() + offline.len() == 0 {
             ui.label(w::body_m(t, t!("No friends match."), t.text_faint));
         }
-        for (title, group) in [(t!("Favorites"), &favorites), (t!("In game"), &in_game), (t!("Online"), &online), (t!("Offline"), &offline)] {
+        for (title, group) in [
+            (t!("Unread messages"), &unread_group),
+            (t!("Favorites"), &favorites),
+            (t!("In game"), &in_game),
+            (t!("Online"), &online),
+            (t!("Offline"), &offline),
+        ] {
             if group.is_empty() {
                 continue;
             }
@@ -632,11 +702,11 @@ fn friend_menu(app: &mut SteamApp, resp: &egui::Response, t: &Theme, persona: &P
     let name = persona.display_name();
     let vp = resp.ctx.viewport_id();
     resp.context_menu(|ui| {
-        ui.label(strong(t, &name, t.text));
+        w::menu_note(ui, t, strong(t, &name, t.text));
         if persona.nickname.is_some() && !persona.name.is_empty() {
-            ui.label(w::body_s(t, &persona.name, t.text_dim));
+            w::menu_note(ui, t, w::body_s(t, &persona.name, t.text_dim));
         }
-        ui.separator();
+        w::menu_line(ui, t);
         if w::menu_item(ui, t, icons::CHAT, t!("Send a message")).clicked() {
             app.friends_window.convs.show(Pane::Chat(persona.steam_id));
             actions.push(Action::MarkRead(persona.steam_id));
@@ -645,7 +715,7 @@ fn friend_menu(app: &mut SteamApp, resp: &egui::Response, t: &Theme, persona: &P
         // In a game: join them, see their server, watch their broadcast, like Steam.
         if let Some(game) = persona.game_app_id.filter(|_| persona.in_game()) {
             let game_name = app.state.app_name(game).map(String::from).unwrap_or_else(|| t!("the game").to_string());
-            ui.separator();
+            w::menu_line(ui, t);
             if let Some(args) = persona.join_args() {
                 if w::menu_item(ui, t, icons::PLAY, t!("Join game")).on_hover_text(&args).clicked() {
                     match app.local.games.iter().find(|g| g.app_id == game) {
@@ -681,7 +751,7 @@ fn friend_menu(app: &mut SteamApp, resp: &egui::Response, t: &Theme, persona: &P
                 ui.close();
             }
         }
-        ui.separator();
+        w::menu_line(ui, t);
         if w::menu_item(ui, t, icons::USER_CIRCLE, t!("View profile")).clicked() {
             actions.push(Action::Navigate { page: "profile".into(), arg: Some(persona.steam_id.to_string()) });
             ui.close();
@@ -690,17 +760,17 @@ fn friend_menu(app: &mut SteamApp, resp: &egui::Response, t: &Theme, persona: &P
             actions.push(Action::Navigate { page: "inventory".into(), arg: Some(persona.steam_id.to_string()) });
             ui.close();
         }
-        ui.menu_button(format!("{}  {}", icons::GEAR, t!("Manage")), |ui| {
-            if ui.button(t!("Add nickname…")).clicked() {
+        w::sub_menu(ui, t, icons::GEAR, t!("Manage"), |ui| {
+            if w::menu_button_row(ui, t, "", t!("Add nickname…")).clicked() {
                 app.friend_dialog = Some((vp, FriendDialog::Nickname { id: persona.steam_id, text: persona.nickname.clone().unwrap_or_default() }));
                 ui.close();
             }
-            if persona.nickname.is_some() && ui.button(t!("Remove nickname")).clicked() {
+            if persona.nickname.is_some() && w::menu_button_row(ui, t, "", t!("Remove nickname")).clicked() {
                 app.client.send(Command::SetNickname { steam_id: persona.steam_id, nickname: None });
                 ui.close();
             }
             let is_fav = app.prefs.favorite_friends.contains(&persona.steam_id);
-            if ui.button(if is_fav { t!("Remove from Favorites") } else { t!("Add to Favorites") }).clicked() {
+            if w::menu_button_row(ui, t, "", if is_fav { t!("Remove from Favorites") } else { t!("Add to Favorites") }).clicked() {
                 if is_fav {
                     app.prefs.favorite_friends.retain(|f| *f != persona.steam_id);
                 } else {
@@ -708,15 +778,15 @@ fn friend_menu(app: &mut SteamApp, resp: &egui::Response, t: &Theme, persona: &P
                 }
                 ui.close();
             }
-            ui.menu_button(t!("Copy SteamID"), |ui| {
+            w::sub_menu(ui, t, "", t!("Copy SteamID"), |ui| {
                 crate::builtin::steam_id_menu(ui, t, persona.steam_id);
             });
-            ui.separator();
-            if ui.button(w::body_m(t, t!("Remove friend…"), t.danger)).clicked() {
+            w::menu_line(ui, t);
+            if danger_row(ui, t, t!("Remove friend…")).clicked() {
                 app.friend_dialog = Some((vp, FriendDialog::Remove { id: persona.steam_id, name: persona.display_name() }));
                 ui.close();
             }
-            if ui.button(w::body_m(t, t!("Block all communication…"), t.danger)).clicked() {
+            if danger_row(ui, t, t!("Block all communication…")).clicked() {
                 app.friend_dialog = Some((vp, FriendDialog::Block { id: persona.steam_id, name: persona.display_name() }));
                 ui.close();
             }
@@ -724,6 +794,11 @@ fn friend_menu(app: &mut SteamApp, resp: &egui::Response, t: &Theme, persona: &P
         let env = Env { state: &app.state, local: &app.local, theme: &app.prefs.theme, zoom: app.prefs.zoom, client: &app.client, actions: &mut *actions };
         app.registry.friend_menu(persona, ui, env);
     });
+}
+
+/// A row for what can't easily be taken back: red in the app's look.
+fn danger_row(ui: &mut Ui, t: &Theme, label: &str) -> egui::Response {
+    if w::client_menus(t) { w::menu_button_row(ui, t, "", label) } else { ui.button(w::body_m(t, label, t.danger)) }
 }
 
 /// Your group chats under the friends, like Steam's list (a click on the

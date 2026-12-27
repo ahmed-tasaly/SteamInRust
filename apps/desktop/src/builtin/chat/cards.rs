@@ -313,7 +313,7 @@ pub(super) fn viewer(ui: &mut Ui, t: &Theme, mem: &mut ChatUi) {
     let Some(src) = mem.viewing.clone() else { return };
     let screen = ui.ctx().content_rect();
     let mut close = false;
-    let modal = egui::Modal::new(egui::Id::unique("chat-image-viewer")).show(ui.ctx(), |ui| {
+    let modal = crate::client_look::modal(t, egui::Id::unique("chat-image-viewer")).show(ui.ctx(), |ui| {
         let max = vec2(screen.width() - 96.0, screen.height() - 140.0).max(vec2(200.0, 150.0));
         let sized = crate::sized_images::inline_url(&src, max.x, max.y, ui.ctx().pixels_per_point());
         let r = ui.add(egui::Image::new(sized).max_width(max.x).max_height(max.y).fit_to_original_size(1.0));
@@ -322,13 +322,13 @@ pub(super) fn viewer(ui: &mut Ui, t: &Theme, mem: &mut ChatUi) {
         }
         ui.add_space(t.spacing.sm);
         ui.horizontal(|ui| {
-            if w::button(ui, t, Some(icons::EXTERNAL), t!("Open in browser"), w::Kind::Secondary, w::Size::Sm).clicked() {
+            if crate::client_look::action(ui, t, Some(icons::EXTERNAL), t!("Open in browser"), w::Kind::Secondary, w::Size::Sm).clicked() {
                 crate::links::open_http(&src);
             }
-            if w::button(ui, t, Some(icons::COPY), t!("Copy link"), w::Kind::Ghost, w::Size::Sm).clicked() {
+            if crate::client_look::action(ui, t, Some(icons::COPY), t!("Copy link"), w::Kind::Ghost, w::Size::Sm).clicked() {
                 ui.ctx().copy_text(src.clone());
             }
-            if w::button(ui, t, Some(icons::X), t!("Close"), w::Kind::Ghost, w::Size::Sm).clicked() {
+            if crate::client_look::action(ui, t, Some(icons::X), t!("Close"), w::Kind::Ghost, w::Size::Sm).clicked() {
                 close = true;
             }
         });

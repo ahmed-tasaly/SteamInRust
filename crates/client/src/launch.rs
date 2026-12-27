@@ -39,18 +39,19 @@ pub enum LaunchMode {
     Unsupported { reason: String },
 }
 
-/// How Play will start this game. Reads the install folder (anti-cheat
-/// files, the executable's bitness), so callers should cache it.
-pub fn mode(app: &OwnedApp, install_dir: &Path) -> LaunchMode {
+/// How Play will start this game with the player's launch option
+/// (`launch_index`, `None` for the default). Reads the install folder
+/// (anti-cheat files, the executable's bitness), so callers should cache it.
+pub fn mode(app: &OwnedApp, install_dir: &Path, launch_index: Option<usize>) -> LaunchMode {
     if crate::compat::SUPPORTED {
         if let Some(os) = crate::compat::installed_platform(app.app_id, install_dir) {
-            return compat_mode(app, install_dir, &os, &crate::compat::load(), &crate::compat::runners());
+            return compat_mode(app, install_dir, launch_index, &os, &crate::compat::load(), &crate::compat::runners());
         }
     }
     if let Some(ac) = anti_cheat(app, install_dir) {
         return LaunchMode::OfficialSteam { anti_cheat: ac };
     }
-    let Some(exe) = executable(app, install_dir) else {
+    let Some(exe) = executable(app, install_dir, launch_index) else {
         return LaunchMode::NoSteam { reason: "no launch option for this system".into() };
     };
     let Some(is64) = exe_bitness(&exe) else {
@@ -68,7 +69,7 @@ pub fn mode(app: &OwnedApp, install_dir: &Path) -> LaunchMode {
 }
 
 /// How the Windows version (`os`) of a game installed on a Mac starts.
-fn compat_mode(app: &OwnedApp, install_dir: &Path, os: &str, cfg: &crate::compat::Config, runners: &[crate::compat::Runner]) -> LaunchMode {
+fn compat_mode(app: &OwnedApp, install_dir: &Path, launch_index: Option<usize>, os: &str, cfg: &crate::compat::Config, runners: &[crate::compat::Runner]) -> LaunchMode {
     if os != "windows" {
         return LaunchMode::Unsupported { reason: "This is another system's version of the game".into() };
     }
@@ -79,7 +80,7 @@ fn compat_mode(app: &OwnedApp, install_dir: &Path, os: &str, cfg: &crate::compat
     let Some(runner) = crate::compat::runner_for(app.app_id, cfg, runners) else {
         return LaunchMode::Unsupported { reason: "Install CrossOver or Wine to play the Windows version".into() };
     };
-    let Some(exe) = executable_for(app, install_dir, "windows") else {
+    let Some(exe) = executable_for(app, install_dir, launch_index, "windows") else {
         return LaunchMode::Unsupported { reason: "no launch option for this system".into() };
     };
     let Some(is64) = pe_is_64bit(&exe) else {
@@ -112,31 +113,33 @@ fn exe_bitness(path: &Path) -> Option<bool> {
     path.is_file().then_some(true)
 }
 
+/// A game, its install folder and the player's launch option.
+type ModeKey = (AppId, PathBuf, Option<usize>);
 /// What [`mode_cached`] remembers.
-static MODE_CACHE: Mutex<Option<std::collections::HashMap<(AppId, PathBuf), (Instant, LaunchMode)>>> = Mutex::new(None);
+static MODE_CACHE: Mutex<Option<std::collections::HashMap<ModeKey, (Instant, LaunchMode)>>> = Mutex::new(None);
 /// Games whose mode is being worked out in the background.
-static MODE_PENDING: Mutex<Option<std::collections::HashSet<(AppId, PathBuf)>>> = Mutex::new(None);
+static MODE_PENDING: Mutex<Option<std::collections::HashSet<ModeKey>>> = Mutex::new(None);
 /// How long a remembered mode counts as current.
 const MODE_FRESH: Duration = Duration::from_secs(60);
 
-fn mode_lookup(key: &(AppId, PathBuf)) -> Option<(bool, LaunchMode)> {
+fn mode_lookup(key: &ModeKey) -> Option<(bool, LaunchMode)> {
     let cache = MODE_CACHE.lock().unwrap();
     cache.as_ref()?.get(key).map(|(at, m)| (at.elapsed() < MODE_FRESH, m.clone()))
 }
 
-fn mode_store(key: (AppId, PathBuf), m: LaunchMode) {
+fn mode_store(key: ModeKey, m: LaunchMode) {
     MODE_CACHE.lock().unwrap().get_or_insert_with(Default::default).insert(key, (Instant::now(), m));
 }
 
 /// Work the mode out on a background thread (once at a time per game).
-fn mode_refresh(app: &OwnedApp, install_dir: &Path) {
-    let key = (app.app_id, install_dir.to_path_buf());
+fn mode_refresh(app: &OwnedApp, install_dir: &Path, launch_index: Option<usize>) {
+    let key = (app.app_id, install_dir.to_path_buf(), launch_index);
     if !MODE_PENDING.lock().unwrap().get_or_insert_with(Default::default).insert(key.clone()) {
         return;
     }
     let (owned, k) = (app.clone(), key.clone());
     let spawned = std::thread::Builder::new().name("launch-mode".into()).spawn(move || {
-        let m = mode(&owned, &k.1);
+        let m = mode(&owned, &k.1, k.2);
         mode_store(k.clone(), m);
         MODE_PENDING.lock().unwrap().get_or_insert_with(Default::default).remove(&k);
     });
@@ -147,17 +150,17 @@ fn mode_refresh(app: &OwnedApp, install_dir: &Path) {
 
 /// [`mode`], remembered: a stale answer is returned at once and refreshed in
 /// the background. Only the very first ask for a game waits for it.
-pub fn mode_cached(app: &OwnedApp, install_dir: &Path) -> LaunchMode {
-    let key = (app.app_id, install_dir.to_path_buf());
+pub fn mode_cached(app: &OwnedApp, install_dir: &Path, launch_index: Option<usize>) -> LaunchMode {
+    let key = (app.app_id, install_dir.to_path_buf(), launch_index);
     match mode_lookup(&key) {
         Some((fresh, m)) => {
             if !fresh {
-                mode_refresh(app, install_dir);
+                mode_refresh(app, install_dir, launch_index);
             }
             m
         }
         None => {
-            let m = mode(app, install_dir);
+            let m = mode(app, install_dir, launch_index);
             mode_store(key, m.clone());
             m
         }
@@ -166,10 +169,10 @@ pub fn mode_cached(app: &OwnedApp, install_dir: &Path) -> LaunchMode {
 
 /// [`mode_cached`] for UI drawn every frame: never waits (reading the install
 /// folder can take tens of milliseconds); `None` until the first answer is in.
-pub fn mode_peek(app: &OwnedApp, install_dir: &Path) -> Option<LaunchMode> {
-    let found = mode_lookup(&(app.app_id, install_dir.to_path_buf()));
+pub fn mode_peek(app: &OwnedApp, install_dir: &Path, launch_index: Option<usize>) -> Option<LaunchMode> {
+    let found = mode_lookup(&(app.app_id, install_dir.to_path_buf(), launch_index));
     if !found.as_ref().is_some_and(|(fresh, _)| *fresh) {
-        mode_refresh(app, install_dir);
+        mode_refresh(app, install_dir, launch_index);
     }
     found.map(|(_, m)| m)
 }
@@ -203,6 +206,10 @@ const ANTI_CHEAT_MARKERS: &[(&str, &str)] = &[
     ("blackcipher", "BlackCipher"),
     ("nexonguard", "Nexon Guard"),
     ("hackshield", "HackShield"),
+    // Built into the game's own program (Overwatch), so there's no file of
+    // its own: go by the two programs Blizzard ships with its games.
+    ("blizzardbrowser", "Blizzard's anti-cheat"),
+    ("blizzarderror", "Blizzard's anti-cheat"),
     ("anticheat", "anti-cheat"),
     ("anti-cheat", "anti-cheat"),
     ("anti_cheat", "anti-cheat"),
@@ -251,12 +258,12 @@ fn scan_markers(dir: &Path, depth: u32) -> Option<&'static str> {
 
 // ---------------------------------------------------------- spawning
 
-fn executable(app: &OwnedApp, install_dir: &Path) -> Option<PathBuf> {
-    executable_for(app, install_dir, model::THIS_OS)
+fn executable(app: &OwnedApp, install_dir: &Path, launch_index: Option<usize>) -> Option<PathBuf> {
+    executable_for(app, install_dir, launch_index, model::THIS_OS)
 }
 
-fn executable_for(app: &OwnedApp, install_dir: &Path, os: &str) -> Option<PathBuf> {
-    let opt = app.launch.iter().find(|o| o.runs_on(os) && !o.executable.is_empty())?;
+fn executable_for(app: &OwnedApp, install_dir: &Path, launch_index: Option<usize>, os: &str) -> Option<PathBuf> {
+    let opt = pick_launch_option(app, install_dir, launch_index, os)?;
     Some(program(&install_dir.join(normalize(&opt.executable))))
 }
 
@@ -398,6 +405,16 @@ pub fn steamclient_dll(is64: bool) -> Option<PathBuf> {
     candidates.into_iter().find(|p| pe_is_64bit(p) == Some(is64))
 }
 
+/// `PATH` with `dir` first, keeping the existing entries.
+#[cfg(windows)]
+fn path_with_dll_dir(dir: &Path, old: Option<&std::ffi::OsStr>) -> Option<std::ffi::OsString> {
+    let mut dirs = vec![dir.to_path_buf()];
+    if let Some(old) = old {
+        dirs.extend(std::env::split_paths(old));
+    }
+    std::env::join_paths(dirs).ok()
+}
+
 /// Arguments for starting an installed game: `user` comes from the player's
 /// local Launch Options, while `connect` comes from an untrusted remote
 /// invite, link, or Rich Presence and is strictly validated by [`safe_connect_args`].
@@ -405,16 +422,37 @@ pub fn steamclient_dll(is64: bool) -> Option<PathBuf> {
 pub struct LaunchArgs {
     pub user: String,
     pub connect: String,
+    /// Optional index into `OwnedApp::launch` chosen by the player.
+    #[serde(default)]
+    pub launch_index: Option<usize>,
 }
 
 impl LaunchArgs {
     pub fn user(user: impl Into<String>) -> Self {
-        Self { user: user.into(), connect: String::new() }
+        Self { user: user.into(), connect: String::new(), launch_index: None }
+    }
+
+    pub fn user_with_option(user: impl Into<String>, launch_index: Option<usize>) -> Self {
+        Self { user: user.into(), connect: String::new(), launch_index }
     }
 
     pub fn connect(connect: impl Into<String>) -> Self {
-        Self { user: String::new(), connect: connect.into() }
+        Self { user: String::new(), connect: connect.into(), launch_index: None }
     }
+}
+
+/// Pick the launch option at `preferred` if valid and made for `os`, otherwise
+/// the first one for `os` whose program is installed: some games list
+/// developer builds that aren't shipped before the real one (#262). When
+/// none is there, the first one for `os`, so the error can name it.
+fn pick_launch_option<'a>(app: &'a OwnedApp, install_dir: &Path, preferred: Option<usize>, os: &str) -> Option<&'a model::LaunchOption> {
+    let matches = |o: &model::LaunchOption| !o.executable.is_empty() && o.runs_on(os);
+    let installed = |o: &model::LaunchOption| program(&install_dir.join(normalize(&o.executable))).is_file();
+    preferred
+        .and_then(|i| app.launch.get(i))
+        .filter(|o| matches(o))
+        .or_else(|| app.launch.iter().find(|o| matches(o) && installed(o)))
+        .or_else(|| app.launch.iter().find(|o| matches(o)))
 }
 
 /// Validate untrusted remote `connect` arguments fail-closed before launching.
@@ -424,15 +462,40 @@ pub fn safe_connect_args(connect: &str) -> Result<Vec<String>, String> {
 
 pub fn spawn(app: &OwnedApp, install_dir: &Path, args: &LaunchArgs) -> Result<Child, String> {
     let connect = safe_connect_args(&args.connect)?;
-    command(app, install_dir, &args.user, &connect)?.spawn().map_err(|e| format!("could not start {}: {e}", app.name))
+    command(app, install_dir, &args.user, &connect, args.launch_index)?.spawn().map_err(|e| format!("could not start {}: {e}", app.name))
 }
 
 /// Start a game with our steamclient: environment like a Steam launch, plus
 /// the pipe and token for the DLL. The registry swap must be in place.
 pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchArgs, ipc_env: &str, account: &str) -> Result<Child, String> {
     let connect = safe_connect_args(&args.connect)?;
-    let mut cmd = command(app, install_dir, &args.user, &connect)?;
+    let mut cmd = command(app, install_dir, &args.user, &connect, args.launch_index)?;
+    // Some games (Monster Hunter Wilds, #179) load `steamclient64.dll` by bare
+    // name instead of reading the registry path. Put our DLL's folder first on
+    // the game's PATH, as it can find Valve's under the official client.
+    #[cfg(windows)]
+    {
+        let is64 = exe_is_64bit(app, install_dir, args.launch_index).unwrap_or(true);
+        if let Some(dir) = steamclient_dll(is64).and_then(|d| d.parent().map(Path::to_path_buf)) {
+            if let Some(path) = path_with_dll_dir(&dir, std::env::var_os("PATH").as_deref()) {
+                cmd.env("PATH", path);
+            }
+        }
+    }
     let id = app.app_id.to_string();
+    // Always capture steamclient DLL diagnostics unless the user overrode the path.
+    // Rotate at 5 MiB so long sessions never grow the file unboundedly.
+    if std::env::var_os("STEAMINRUST_STEAMCLIENT_LOG").is_none() {
+        if let Some(dirs) = directories::ProjectDirs::from("", "", "SteamInRust") {
+            let log_dir = dirs.data_local_dir();
+            let _ = std::fs::create_dir_all(log_dir);
+            let log_path = log_dir.join("steamclient.log");
+            if std::fs::metadata(&log_path).is_ok_and(|m| m.len() > 5 * 1024 * 1024) {
+                let _ = std::fs::rename(&log_path, log_dir.join("steamclient.old.log"));
+            }
+            cmd.env("STEAMINRUST_STEAMCLIENT_LOG", log_path);
+        }
+    }
     cmd.env(crate::ipc::protocol::ENV_IPC, ipc_env)
         .env("SteamOverlayGameId", &id)
         .env("SteamClientLaunch", "1")
@@ -441,6 +504,14 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
         .env("SteamUser", account);
     if let Some(log) = std::env::var_os("STEAMINRUST_STEAMCLIENT_LOG") {
         cmd.env(crate::ipc::protocol::ENV_LOG, log);
+    }
+    // The overlay's shortcut: the game's steamclient listens for the same keys.
+    if let Some(hotkey) = crate::ingame::hotkey() {
+        cmd.env("STEAMINRUST_OVERLAY_HOTKEY", hotkey);
+    }
+    // The screenshot key, likewise.
+    if let Some(hotkey) = crate::ingame::screenshot_hotkey() {
+        cmd.env("STEAMINRUST_SCREENSHOT_HOTKEY", hotkey);
     }
     cmd.spawn().map_err(|e| format!("could not start {}: {e}", app.name))
 }
@@ -468,10 +539,7 @@ pub fn compat_runner(app: &OwnedApp) -> Result<(crate::compat::Runner, PathBuf),
 pub fn spawn_compat(app: &OwnedApp, install_dir: &Path, args: &LaunchArgs, how: &CompatLaunch) -> Result<Child, String> {
     use crate::compat::{self, windows_path};
     let connect = safe_connect_args(&args.connect)?;
-    let opt = app
-        .launch
-        .iter()
-        .find(|o| o.runs_on("windows") && !o.executable.is_empty())
+    let opt = pick_launch_option(app, install_dir, args.launch_index, "windows")
         .ok_or_else(|| format!("{} has no Windows launch option", app.name))?;
     let (runner, prefix) = compat_runner(app)?;
     let exe = install_dir.join(normalize(&opt.executable));
@@ -531,11 +599,8 @@ fn quote_args(args: &[String]) -> String {
         .join(" ")
 }
 
-fn command(app: &OwnedApp, install_dir: &Path, extra_args: &str, connect: &[String]) -> Result<Command, String> {
-    let opt = app
-        .launch
-        .iter()
-        .find(|o| o.runs_on_this_os() && !o.executable.is_empty())
+fn command(app: &OwnedApp, install_dir: &Path, extra_args: &str, connect: &[String], launch_index: Option<usize>) -> Result<Command, String> {
+    let opt = pick_launch_option(app, install_dir, launch_index, model::THIS_OS)
         .ok_or_else(|| format!("{} has no launch option for this OS", app.name))?;
 
     let target = install_dir.join(normalize(&opt.executable));
@@ -612,7 +677,40 @@ pub fn kill_in_folder(dir: &Path) {
     }
 }
 
-pub fn wait(app_id: AppId, mut child: Child) -> AppId {
+/// Wait for a game we started to close.
+///
+/// What Steam starts is often only a launcher (`Sen4Launcher.exe`,
+/// `Launcher.exe`, ...): it starts the real game and exits right away. The
+/// game then still needs Steam's "which steamclient" answers (the registry
+/// swap) and our process id in `ActiveProcess`, so the session has to last
+/// as long as anything from the game's folder runs, not as long as the
+/// process we spawned.
+#[cfg(windows)]
+pub fn wait_game(app_id: AppId, mut child: Child, dir: &Path) -> AppId {
+    let mut seen = false;
+    let mut last_seen = std::time::Instant::now();
+    let mut exited = None;
+    loop {
+        if !win::processes_in(dir).is_empty() {
+            seen = true;
+            last_seen = std::time::Instant::now();
+        }
+        if exited.is_none() && child.try_wait().map(|s| s.is_some()).unwrap_or(true) {
+            exited = Some(std::time::Instant::now());
+        }
+        if let Some(at) = exited {
+            // Nothing from the folder for a moment: the game really closed.
+            if (seen && last_seen.elapsed().as_secs() >= 2) || (!seen && at.elapsed().as_secs() >= 15) {
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+    }
+    app_id
+}
+
+#[cfg(not(windows))]
+pub fn wait_game(app_id: AppId, mut child: Child, _dir: &Path) -> AppId {
     let _ = child.wait();
     app_id
 }
@@ -659,6 +757,12 @@ pub fn swap_begin(token: &str, dll: &Path, _is64: bool, _account_id: u32) -> Res
 
 #[cfg(not(target_os = "macos"))]
 pub fn swap_begin(token: &str, dll: &Path, is64: bool, account_id: u32) -> Result<(), String> {
+    // The game checks that the process we put in `pid` runs. Not fatal: some
+    // games start without that answer.
+    #[cfg(windows)]
+    if let Err(e) = crate::process_access::let_games_see_us() {
+        tracing::warn!("games may say Steam isn't running: {e}");
+    }
     let mut swap = SWAP.lock().unwrap();
     let state = swap.get_or_insert_with(|| Swap {
         saved: Saved {
@@ -698,6 +802,66 @@ pub fn swap_loaded(token: &str) {
     swap_loaded_registry(token);
 }
 
+/// The first process of a launch to load our DLL may only be a launcher:
+/// Satisfactory's FactoryGameSteam.exe loads it at once, then starts
+/// FactoryGameSteam-Win64-Shipping.exe, whose steam_api reads the registry
+/// again seconds later and found Valve's DLL (SteamAPI_Init failed, the game
+/// loaded forever). So the DLL path stays until no process of the launch
+/// has connected for `LOADED_GRACE`, or for `NEXT_GRACE` once a second one
+/// has (the launcher's game: it stays a little in case that one starts
+/// another). Kept short: while it stays, a game started from Valve's Steam
+/// would load our DLL too.
+pub const LOADED_GRACE: Duration = Duration::from_secs(20);
+/// See [`LOADED_GRACE`].
+pub const NEXT_GRACE: Duration = Duration::from_secs(8);
+
+/// Each launch's last hello and the processes that said it.
+struct Hello {
+    token: String,
+    at: Instant,
+    pids: Vec<u32>,
+}
+
+static HELLOS: Mutex<Vec<Hello>> = Mutex::new(Vec::new());
+
+/// Process `pid` of this launch loaded our DLL: call `swap_settle` after
+/// `NEXT_GRACE` and after `LOADED_GRACE`.
+pub fn swap_hello(token: &str, pid: u32) {
+    mark_hello(&mut HELLOS.lock().unwrap(), token, pid, Instant::now());
+}
+
+/// After a hello: put the DLL path back, unless another process of the
+/// launch connected since (its own settle comes later).
+pub fn swap_settle(token: &str) {
+    if settle_due(&mut HELLOS.lock().unwrap(), token, Instant::now()) {
+        swap_loaded(token);
+    }
+}
+
+fn mark_hello(hellos: &mut Vec<Hello>, token: &str, pid: u32, now: Instant) {
+    let Some(h) = hellos.iter_mut().find(|h| h.token == token) else {
+        hellos.push(Hello { token: token.to_string(), at: now, pids: vec![pid] });
+        return;
+    };
+    h.at = now;
+    if !h.pids.contains(&pid) {
+        h.pids.push(pid);
+    }
+}
+
+/// True (and forgets the launch) once its last hello is old enough:
+/// `NEXT_GRACE` when a second process has connected, else `LOADED_GRACE`.
+fn settle_due(hellos: &mut Vec<Hello>, token: &str, now: Instant) -> bool {
+    let grace = |h: &Hello| if h.pids.len() >= 2 { NEXT_GRACE } else { LOADED_GRACE };
+    match hellos.iter().position(|h| h.token == token) {
+        Some(i) if now.saturating_duration_since(hellos[i].at) >= grace(&hellos[i]) => {
+            hellos.swap_remove(i);
+            true
+        }
+        _ => false,
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 fn swap_loaded_registry(token: &str) {
     let mut swap = SWAP.lock().unwrap();
@@ -710,6 +874,7 @@ fn swap_loaded_registry(token: &str) {
 
 /// One of our games closed.
 pub fn swap_exited(token: &str) {
+    HELLOS.lock().unwrap().retain(|h| h.token != token);
     #[cfg(target_os = "macos")]
     crate::ipctool::exited(token);
     #[cfg(not(target_os = "macos"))]
@@ -820,8 +985,8 @@ pub fn repair_registry() {
 }
 
 /// Is the game's executable 64-bit? (`None`: no executable / not a program.)
-pub fn exe_is_64bit(app: &OwnedApp, install_dir: &Path) -> Option<bool> {
-    exe_bitness(&executable(app, install_dir)?)
+pub fn exe_is_64bit(app: &OwnedApp, install_dir: &Path, launch_index: Option<usize>) -> Option<bool> {
+    exe_bitness(&executable(app, install_dir, launch_index)?)
 }
 
 pub fn reg_string(sub: &str, value: &str) -> Option<String> {
@@ -893,11 +1058,14 @@ pub fn run_through_steam(app_id: AppId, args: &LaunchArgs, steam_id: u64, offlin
         }
     }
     let _restore = RestoreLogin;
+    let _launch = SteamLaunch::begin();
     let exe = steam_exe().ok_or_else(|| "This game uses anti-cheat and runs through the official Steam client, which isn't installed. Install Steam from store.steampowered.com, sign in, then press Play again.".to_string())?;
     if offline && !steam_running() && remembered_account(steam_id).is_none() {
         return Err("This game uses anti-cheat and runs through the official Steam client. Steam can only start offline for an account it remembers: sign in to Steam once with \"Remember me\" while online.".into());
     }
-    if !steam_running() {
+    // Started here just for this game: it closes again afterwards.
+    let ours = !steam_running();
+    if ours {
         start_steam(&exe, steam_id, offline)?;
     }
     if !wait_until(Duration::from_secs(20), signed_in) && win::reg_dword(ACTIVE, "ActiveUser").unwrap_or(0) == 0 {
@@ -922,10 +1090,111 @@ pub fn run_through_steam(app_id: AppId, args: &LaunchArgs, steam_id: u64, offlin
         return Err("Steam didn't start the game. Check the Steam window for a message.".into());
     }
     started();
+    if ours && cfg!(windows) {
+        close_steam_when_idle(exe);
+    }
     while app_running(app_id) {
         std::thread::sleep(Duration::from_secs(2));
     }
     Ok(())
+}
+
+// Games with anti-cheat need the official client for as long as they run, so
+// SteamInRust starts it when it isn't open. Once they've closed, the Steam
+// that was started only for them closes too.
+
+/// How long no game may run before the Steam we started closes: some games
+/// restart themselves (updates, anti-cheat).
+const STEAM_IDLE: Duration = Duration::from_secs(15);
+
+static CLOSE_STEAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Settings: close the official client we started once its game has closed.
+pub fn set_close_steam(on: bool) {
+    CLOSE_STEAM.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The official client as [`close_steam_when_idle`] sees it.
+struct OurSteam {
+    /// Launches through it under way, from Play until the game closes.
+    launches: usize,
+    /// A thread waits to close it.
+    watched: bool,
+    /// It's closing: a new launch waits, then starts it again.
+    closing: bool,
+}
+
+static OUR_STEAM: Mutex<OurSteam> = Mutex::new(OurSteam { launches: 0, watched: false, closing: false });
+
+/// A launch through the official client: Steam isn't closed meanwhile.
+struct SteamLaunch;
+
+impl SteamLaunch {
+    fn begin() -> Self {
+        loop {
+            let mut s = OUR_STEAM.lock().unwrap();
+            if !s.closing {
+                s.launches += 1;
+                return Self;
+            }
+            drop(s);
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+}
+
+impl Drop for SteamLaunch {
+    fn drop(&mut self) {
+        OUR_STEAM.lock().unwrap().launches -= 1;
+    }
+}
+
+/// Since when no game has run.
+#[derive(Default)]
+struct Idle(Option<Instant>);
+
+impl Idle {
+    /// True once nothing has been busy for [`STEAM_IDLE`].
+    fn over(&mut self, busy: bool, now: Instant) -> bool {
+        if busy {
+            self.0 = None;
+            return false;
+        }
+        now.saturating_duration_since(*self.0.get_or_insert(now)) >= STEAM_IDLE
+    }
+}
+
+/// In the background: close the Steam running now once no game has run for a
+/// while. `-shutdown` lets it finish its cloud sync first, like its own Exit.
+fn close_steam_when_idle(exe: PathBuf) {
+    let steam = || win::reg_dword(ACTIVE, "pid").filter(|_| steam_running());
+    let Some(pid) = steam() else { return };
+    if std::mem::replace(&mut OUR_STEAM.lock().unwrap().watched, true) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let mut idle = Idle::default();
+        // Closed or restarted by the player: it's theirs now.
+        while steam() == Some(pid) {
+            let playing = win::reg_dword("Software\\Valve\\Steam", "RunningAppID").unwrap_or(0) != 0;
+            let mut s = OUR_STEAM.lock().unwrap();
+            if idle.over(playing || s.launches > 0, Instant::now()) {
+                if CLOSE_STEAM.load(std::sync::atomic::Ordering::Relaxed) {
+                    s.closing = true;
+                    drop(s);
+                    tracing::info!("the game closed: closing the official Steam client started for it");
+                    let _ = quiet(Command::new(&exe).arg("-shutdown")).spawn();
+                    wait_until(Duration::from_secs(60), || !steam_running());
+                }
+                break;
+            }
+            drop(s);
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        let mut s = OUR_STEAM.lock().unwrap();
+        s.watched = false;
+        s.closing = false;
+    });
 }
 
 fn start_steam(exe: &Path, steam_id: u64, offline: bool) -> Result<(), String> {
@@ -1489,6 +1758,55 @@ mod steam_drm_tests {
 mod tests {
     use super::*;
 
+    #[test]
+    fn steam_closes_only_after_no_game_has_run_for_a_while() {
+        let (t0, s) = (Instant::now(), Duration::from_secs);
+        let mut idle = Idle::default();
+        assert!(!idle.over(true, t0));
+        // The game closes, then restarts itself 10 s later.
+        assert!(!idle.over(false, t0 + s(100)));
+        assert!(!idle.over(false, t0 + s(109)));
+        assert!(!idle.over(true, t0 + s(110)));
+        // Closed for good: the wait starts over.
+        assert!(!idle.over(false, t0 + s(200)));
+        assert!(!idle.over(false, t0 + s(200) + STEAM_IDLE - s(1)));
+        assert!(idle.over(false, t0 + s(200) + STEAM_IDLE));
+    }
+
+    #[test]
+    fn a_launch_waits_while_steam_closes() {
+        OUR_STEAM.lock().unwrap().closing = true;
+        let launch = std::thread::spawn(SteamLaunch::begin);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(OUR_STEAM.lock().unwrap().launches, 0);
+        OUR_STEAM.lock().unwrap().closing = false;
+        let launch = launch.join().unwrap();
+        assert_eq!(OUR_STEAM.lock().unwrap().launches, 1);
+        drop(launch);
+        assert_eq!(OUR_STEAM.lock().unwrap().launches, 0);
+    }
+
+    #[test]
+    fn keeps_the_dll_while_a_launchers_game_starts() {
+        let (t0, s) = (Instant::now(), Duration::from_secs);
+        let mut hellos = Vec::new();
+        // FactoryGameSteam.exe connects, the game itself 8 s later: settled
+        // shortly after the game's hello, not the whole grace.
+        mark_hello(&mut hellos, "a", 1, t0);
+        mark_hello(&mut hellos, "a", 1, t0 + s(2));
+        mark_hello(&mut hellos, "a", 2, t0 + s(8));
+        assert!(!settle_due(&mut hellos, "a", t0 + s(8) + NEXT_GRACE - s(1)));
+        // A third process right after the second keeps it.
+        mark_hello(&mut hellos, "a", 3, t0 + s(12));
+        assert!(!settle_due(&mut hellos, "a", t0 + s(8) + NEXT_GRACE));
+        assert!(settle_due(&mut hellos, "a", t0 + s(12) + NEXT_GRACE));
+        assert!(!settle_due(&mut hellos, "a", t0 + s(100)), "settled once");
+        // A game on its own: settled after the whole grace.
+        mark_hello(&mut hellos, "b", 4, t0);
+        assert!(!settle_due(&mut hellos, "b", t0 + LOADED_GRACE - s(1)));
+        assert!(settle_due(&mut hellos, "b", t0 + LOADED_GRACE));
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn reads_steams_registry_file() {
@@ -1529,13 +1847,13 @@ mod tests {
         g.launch[0].os_list = "windows".into();
         let wine = Runner { id: "wine-devel".into(), name: "Wine Devel".into(), kind: Kind::Wine, wine: "/x/wine".into() };
         let cfg = Config::default();
-        assert!(matches!(compat_mode(&g, &dir, "windows", &cfg, std::slice::from_ref(&wine)), LaunchMode::Compat { runner, .. } if runner == "Wine Devel"));
+        assert!(matches!(compat_mode(&g, &dir, None, "windows", &cfg, std::slice::from_ref(&wine)), LaunchMode::Compat { runner, .. } if runner == "Wine Devel"));
         // No runner on this Mac: it can't start, and says why.
-        assert!(matches!(compat_mode(&g, &dir, "windows", &cfg, &[]), LaunchMode::Unsupported { .. }));
+        assert!(matches!(compat_mode(&g, &dir, None, "windows", &cfg, &[]), LaunchMode::Unsupported { .. }));
         // Anti-cheat: never through a runner.
-        assert!(matches!(compat_mode(&app(vec![8], "game.exe"), &dir, "windows", &cfg, std::slice::from_ref(&wine)), LaunchMode::AntiCheatOnMac { .. }));
+        assert!(matches!(compat_mode(&app(vec![8], "game.exe"), &dir, None, "windows", &cfg, std::slice::from_ref(&wine)), LaunchMode::AntiCheatOnMac { .. }));
         std::fs::create_dir_all(dir.join("EasyAntiCheat")).unwrap();
-        assert!(matches!(compat_mode(&g, &dir, "windows", &cfg, std::slice::from_ref(&wine)), LaunchMode::AntiCheatOnMac { anti_cheat } if anti_cheat == "Easy Anti-Cheat"));
+        assert!(matches!(compat_mode(&g, &dir, None, "windows", &cfg, std::slice::from_ref(&wine)), LaunchMode::AntiCheatOnMac { anti_cheat } if anti_cheat == "Easy Anti-Cheat"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1547,6 +1865,49 @@ mod tests {
             launch: vec![model::LaunchOption { executable: exe.into(), arguments: String::new(), working_dir: String::new(), description: String::new(), os_list: String::new() }],
             ..Default::default()
         }
+    }
+
+    /// Like Horizon Forbidden West: developer builds that aren't shipped come
+    /// before the real program (#262).
+    #[test]
+    fn default_launch_option_skips_programs_that_are_not_installed() {
+        let dir = std::env::temp_dir().join(format!("sir-launch-default-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut g = app(vec![], "dev.exe");
+        g.launch.extend(app(vec![], "game.exe").launch);
+        g.launch.extend(app(vec![], "tool.exe").launch);
+        let exe = |index| executable(&g, &dir, index).unwrap();
+        // Nothing installed: the first one, so the error names a program.
+        assert_eq!(exe(None), dir.join("dev.exe"));
+        fake_pe64(&dir.join("game.exe"));
+        fake_pe64(&dir.join("tool.exe"));
+        assert_eq!(exe(None), dir.join("game.exe"));
+        assert_eq!(command(&g, &dir, "", &[], None).unwrap().get_program(), dir.join("game.exe").as_os_str());
+        // The player's choice wins, even when it isn't there.
+        assert_eq!(exe(Some(2)), dir.join("tool.exe"));
+        assert_eq!(exe(Some(0)), dir.join("dev.exe"));
+        // An option that's gone from the list: the default.
+        assert_eq!(exe(Some(9)), dir.join("game.exe"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mode_and_bitness_follow_the_chosen_launch_option() {
+        let dir = std::env::temp_dir().join(format!("sir-launch-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        fake_pe64(&dir.join("game.exe"));
+        let mut g = app(vec![], "dev.exe");
+        g.launch.extend(app(vec![], "game.exe").launch);
+        let not_found = LaunchMode::NoSteam { reason: "game file not found".into() };
+        assert_eq!(exe_is_64bit(&g, &dir, Some(0)), None);
+        assert_eq!(mode(&g, &dir, Some(0)), not_found);
+        for index in [None, Some(1)] {
+            assert_eq!(exe_is_64bit(&g, &dir, index), Some(true));
+            assert_ne!(mode(&g, &dir, index), not_found);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1563,6 +1924,12 @@ mod tests {
         // A BattlEye folder a level down.
         std::fs::create_dir_all(dir.join("bin").join("BattlEye")).unwrap();
         assert_eq!(anti_cheat(&app(vec![], "game.exe"), &dir).as_deref(), Some("BattlEye"));
+        // Overwatch: nothing is named after its anti-cheat.
+        let overwatch = dir.join("Overwatch");
+        std::fs::create_dir_all(overwatch.join("ErrorReporting").join("x64")).unwrap();
+        assert_eq!(anti_cheat(&app(vec![], "Overwatch.exe"), &overwatch), None);
+        std::fs::write(overwatch.join("ErrorReporting").join("x64").join("BlizzardError.exe"), b"").unwrap();
+        assert_eq!(anti_cheat(&app(vec![], "Overwatch.exe"), &overwatch).as_deref(), Some("Blizzard's anti-cheat"));
         // Unreadable folder: treated as anti-cheat.
         assert!(anti_cheat(&app(vec![], "game.exe"), &dir.join("missing")).is_some());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1722,18 +2089,28 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn dll_folder_goes_first_on_path() {
+        let old = std::env::join_paths([r"C:\Windows", r"C:\Windows\System32"]).unwrap();
+        let path = super::path_with_dll_dir(Path::new(r"D:\Games\SteamInRust"), Some(&old)).unwrap();
+        let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        assert_eq!(dirs, [PathBuf::from(r"D:\Games\SteamInRust"), PathBuf::from(r"C:\Windows"), PathBuf::from(r"C:\Windows\System32")]);
+    }
+
     #[test]
     fn command_keeps_user_and_connect_separate() {
         let dir = std::env::temp_dir().join(format!("sir-cmd-{}", std::process::id()));
         let app_obj = app(vec![], "game.exe");
         let connect = safe_connect_args("+connect 192.168.1.10:27015").unwrap();
-        let cmd = command(&app_obj, &dir, "-novid \"-scale 2\"", &connect).unwrap();
+        let cmd = command(&app_obj, &dir, "-novid \"-scale 2\"", &connect, None).unwrap();
         let argv: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
         assert_eq!(argv, ["-novid", "-scale 2", "+connect", "192.168.1.10:27015"]);
 
         let malicious = LaunchArgs {
             user: "-novid".into(),
             connect: "+connect 1.2.3.4:27015 --renderer-cmd-prefix=calc".into(),
+            launch_index: None,
         };
         assert!(spawn(&app_obj, &dir, &malicious).is_err());
     }

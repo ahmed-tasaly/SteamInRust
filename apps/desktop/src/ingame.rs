@@ -37,6 +37,8 @@ pub struct Session {
     theme: Option<ui::Theme>,
     /// Frames per second the game last reported.
     pub fps: Option<u32>,
+    /// What a controller's D-pad is on.
+    focus: crate::pad_focus::PadFocus,
     /// The last F12 screenshot: saved or not, and when.
     pub shot: Option<(bool, Instant)>,
 }
@@ -47,8 +49,14 @@ impl Session {
         egui_extras::install_image_loaders(&ctx);
         ui::install_fonts(&ctx);
         crate::image_cache::ImageCache::install(&ctx, rt.handle().clone());
+        // The overlay draws the same pages as the main window, so it needs the
+        // same picture loaders: the sized one the widgets ask for, and the
+        // texture cache that keeps their pictures apart.
+        crate::sized_images::SizedLoader::install(&ctx);
+        crate::texture_cache::TextureCache::install(&ctx);
         theme.apply(&ctx);
         no_animations(&ctx);
+        ctx.options_mut(|o| o.input_options.line_scroll_speed = crate::app::WHEEL_NOTCH);
         let wake_at: Arc<Mutex<Option<Instant>>> = Arc::default();
         let (w, main) = (wake_at.clone(), main.clone());
         // Images loading, animations, the clock: run again when it asks.
@@ -79,6 +87,7 @@ impl Session {
             resend: false,
             theme: Some(theme.clone()),
             fps: None,
+            focus: Default::default(),
             shot: None,
         }
     }
@@ -173,7 +182,15 @@ impl Session {
         let pos = |x: f32, y: f32| Pos2::new(x / ppp, y / ppp);
         for e in events {
             match e {
-                Input::Move { x, y } => self.events.push(Event::PointerMoved(pos(x, y))),
+                Input::Move { x, y } => {
+                    self.focus.pointer_at(pos(x, y));
+                    self.events.push(Event::PointerMoved(pos(x, y)));
+                }
+                Input::Step(way) => {
+                    let way = [Vec2::UP, Vec2::RIGHT, Vec2::DOWN, Vec2::LEFT][way as usize % 4];
+                    let to = self.focus.step(&self.ctx, way, &mut self.events);
+                    self.point(to);
+                }
                 Input::Button { button, down, x, y } => {
                     let button = match button {
                         0 => PointerButton::Primary,
@@ -213,6 +230,15 @@ impl Session {
         }
     }
 
+    /// The D-pad went somewhere: so does the pointer.
+    fn point(&mut self, to: Option<Pos2>) {
+        let Some(to) = to else { return };
+        self.events.push(Event::PointerMoved(to));
+        let at = to.to_vec2() * self.native();
+        self.conn.send(&ToGame::Point { x: at.x, y: at.y });
+        self.wake_now();
+    }
+
     /// Whether the UI should run now; if not yet, asks the main window to
     /// come back in time.
     fn due(&self, main: &egui::Context) -> bool {
@@ -230,7 +256,7 @@ impl Session {
 
     /// Run the overlay UI with the game's input and send the frame. `draw`
     /// is false when nothing should show (closed, nothing pinned).
-    pub fn run(&mut self, main: &egui::Context, draw: bool, ui: impl FnMut(&mut egui::Ui)) {
+    pub fn run(&mut self, main: &egui::Context, draw: bool, mut ui: impl FnMut(&mut egui::Ui)) {
         self.stats.pass(main.viewport_id());
         if !draw {
             if !self.sent_empty {
@@ -266,8 +292,19 @@ impl Session {
         vp.native_pixels_per_point = Some(native);
         vp.focused = Some(true);
         vp.monitor_size = Some(Vec2::new(w, h) / native);
-        let mut out = self.ctx.run_ui(raw, ui);
+        // The pointer is hidden on the button the D-pad is on: a ring shows it.
+        let ring = self.focus.ring(&self.ctx).filter(|_| self.game_open);
+        let accent = self.theme.as_ref().map_or(egui::Color32::WHITE, |t| t.accent);
+        let mut out = self.ctx.run_ui(raw, |u| {
+            ui(u);
+            if let Some(r) = ring {
+                let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("pad-ring"));
+                u.ctx().layer_painter(layer).rect_stroke(r.expand(2.0), 6.0, egui::Stroke::new(2.0, accent), egui::StrokeKind::Outside);
+            }
+        });
         self.pixels_per_point = out.pixels_per_point;
+        let scrolled = self.focus.scrolled(&self.ctx);
+        self.point(scrolled);
         for c in &out.platform_output.commands {
             match c {
                 egui::OutputCommand::CopyText(t) => main.copy_text(t.clone()),
@@ -289,7 +326,7 @@ impl Session {
                 wake(main, info.repaint_delay.max(Duration::from_millis(15)));
             }
         }
-        let cursor = cursor(out.platform_output.cursor_icon);
+        let cursor = if ring.is_some() { wire::cursor::NONE } else { cursor(out.platform_output.cursor_icon) };
         let mut textures = std::mem::take(&mut out.textures_delta);
         let mut set: Vec<wire::TexSet> = textures
             .set

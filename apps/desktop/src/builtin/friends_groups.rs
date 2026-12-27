@@ -191,18 +191,18 @@ impl Friends {
         let Some(group) = self.leave_confirm else { return };
         let name = ctx.state.chat_groups.as_ref().and_then(|r| r.as_ref().ok()).and_then(|l| l.iter().find(|g| g.id == group)).map(|g| group_name(ctx.state, g)).unwrap_or_default();
         let mut done = false;
-        egui::Modal::new(egui::Id::unique(("leave-group", group))).show(ui.ctx(), |ui| {
+        crate::client_look::modal(t, egui::Id::unique(("leave-group", group))).show(ui.ctx(), |ui| {
             ui.set_width((ui.ctx().content_rect().width() - 64.0).clamp(240.0, 400.0));
-            ui.add(egui::Label::new(w::heading_s(t, t!("Leave {name}?", name = name), t.text)).wrap());
+            crate::client_look::title(ui, t, w::heading_s(t, t!("Leave {name}?", name = name), t.text));
             ui.add(egui::Label::new(w::body_s(t, t!("You'll stop getting its messages. Someone in it can invite you back. (Steam has no way to delete a group chat; it ends when everyone has left.)"), t.text_dim)).wrap());
             ui.add_space(t.spacing.md);
-            ui.horizontal(|ui| {
-                if w::button(ui, t, Some(icons::SIGN_OUT), t!("Leave group chat"), w::Kind::Danger, w::Size::Sm).clicked() {
+            crate::client_look::button_row(ui, t, |ui| {
+                if crate::client_look::action(ui, t, Some(icons::SIGN_OUT), t!("Leave group chat"), w::Kind::Danger, w::Size::Sm).clicked() {
                     ctx.send(Command::LeaveChatGroup { group });
                     convs.close(Pane::Group(group, 0));
                     done = true;
                 }
-                if w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                if crate::client_look::action(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Sm).clicked() {
                     done = true;
                 }
             });

@@ -153,20 +153,20 @@ impl Profile {
     fn craft_dialog(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, url: &str) {
         let Some(app) = self.craft_confirm else { return };
         let mut close = false;
-        egui::Modal::new(egui::Id::unique("craft-badge")).show(ui.ctx(), |ui| {
+        crate::client_look::modal(t, egui::Id::unique("craft-badge")).show(ui.ctx(), |ui| {
             ui.set_width(380.0);
-            ui.label(w::heading_s(t, t!("Craft this badge?"), t.text));
+            crate::client_look::title(ui, t, w::heading_s(t, t!("Craft this badge?"), t.text));
             ui.add_space(4.0);
             ui.add(egui::Label::new(w::body_m(t, t!("One of each card in the set is used up. You get the next badge level, XP, and a random emoticon, background and coupon."), t.text_dim)).wrap());
             ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                if w::button(ui, t, Some(icons::SPARKLE), t!("Craft badge"), w::Kind::Primary, w::Size::Md).clicked() {
+            crate::client_look::button_row(ui, t, |ui| {
+                if crate::client_look::action(ui, t, Some(icons::SPARKLE), t!("Craft badge"), w::Kind::Primary, w::Size::Md).clicked() {
                     self.crafting = true;
                     self.craft_url = Some(url.to_string());
                     ctx.send(Command::CraftBadge { app_id: app, foil: false });
                     close = true;
                 }
-                if w::button(ui, t, None, t!("Not now"), w::Kind::Ghost, w::Size::Md).clicked() {
+                if crate::client_look::action(ui, t, None, t!("Not now"), w::Kind::Ghost, w::Size::Md).clicked() {
                     close = true;
                 }
             });

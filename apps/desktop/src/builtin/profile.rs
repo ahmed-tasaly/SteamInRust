@@ -27,6 +27,8 @@ pub(crate) mod files;
 pub(crate) mod themes;
 #[path = "profile_more.rs"]
 mod more;
+#[path = "profile_client.rs"]
+mod like_client;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum GameSort {
@@ -51,6 +53,7 @@ pub struct Profile {
     games_page: usize,
     showcase_requested: HashSet<SteamId>,
     comments_requested: HashSet<SteamId>,
+    comments_loading: HashSet<SteamId>,
     comment_draft: String,
     /// The badge whose own page is open (its link), on the badges page.
     badge_open: Option<String>,
@@ -92,10 +95,23 @@ impl Extension for Profile {
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
         self.edit_event(event, ctx);
         self.badge_event(event, ctx);
-        if let client::Event::CommentPosted { result, .. } = event {
+        if matches!(event, client::Event::LoggedOut { .. } | client::Event::LoggedIn { .. }) {
+            self.comments_requested.clear();
+            self.comments_loading.clear();
+            self.comment_start.clear();
+            self.comment_draft.clear();
+        }
+        if let client::Event::Comments { steam_id, .. } = event {
+            self.comments_loading.remove(steam_id);
+        }
+        if let client::Event::ProfileSaved { what: model::ProfileSave::Privacy, result: Ok(()) } = event {
+            self.comments_requested.remove(&ctx.state.steam_id);
+        }
+        if let client::Event::CommentPosted { steam_id, result } = event {
             match result {
                 Ok(()) => {
                     self.comment_draft.clear();
+                    self.comment_start.remove(steam_id);
                     ctx.toast(t!("Comment posted"));
                 }
                 Err(e) => ctx.toast(t!("Couldn't post the comment: {error}", error = i18n::tr_dyn(e))),
@@ -132,6 +148,11 @@ impl Extension for Profile {
             Some("inventory") => Sub::Inventory,
             _ => Sub::None,
         };
+        if self.sub == Sub::None {
+            // Recheck when opening the overview again: the owner may have
+            // changed the wall's visibility or who can post since last time.
+            self.comments_requested.clear();
+        }
         self.badge_open = None;
         // "<id>/badges/<app>": that game's badge.
         if let (Some(id), Some(app)) = (self.viewing, parts.next().and_then(|a| a.parse::<u32>().ok())) {
@@ -167,6 +188,11 @@ impl Extension for Profile {
             Sub::Wishlist => Here::Wishlist,
             Sub::Inventory => Here::Inventory,
             Sub::None | Sub::Edit => Here::Profile,
+        };
+        // Laid out like Steam's page, the boxes wear the profile's colors too.
+        let t = match &data.info {
+            Some(i) if t.is_client(ui::theme::Area::Profile) => themes::themed(&t, &i.theme).unwrap_or(t),
+            _ => t,
         };
         // The links swap only this column; comments stay under it.
         let go = frame(ui, &t, &data, here, false, |ui| {
@@ -317,7 +343,7 @@ impl FrameData {
             wants.push(Command::LoadBadges { steam_id: id });
         }
         let name = if mine && !state.persona_name.is_empty() { state.persona_name.clone() } else { persona.name.clone() };
-        let owned = state.apps.as_ref().map(|a| a.values().filter(|a| !a.is_dlc()).count());
+        let owned = state.apps.as_ref().map(|a| a.values().filter(|a| a.listed()).count());
         let games = match state.player_games.get(&id) {
             Some(Ok(g)) if mine && g.is_empty() => owned.map(|n| n.to_string()).unwrap_or_default(),
             Some(Ok(g)) => g.len().to_string(),
@@ -375,6 +401,9 @@ pub(crate) fn frame(ui: &mut Ui, t: &Theme, d: &FrameData, here: Here, embedded:
     let steam_theme = d.info.as_ref().filter(|i| !i.theme.is_empty()).and_then(|i| themes::get(&i.theme));
     let themed = d.info.as_ref().and_then(|i| themes::themed(t, &i.theme));
     let t = themed.as_ref().unwrap_or(t);
+    if t.is_client(ui::theme::Area::Profile) {
+        return like_client::frame(ui, t, d, here, embedded, main);
+    }
     let full = if embedded { ui.clip_rect() } else { ui.max_rect() };
     // The profile's own background from Steam (a picture they chose), or the theme's.
     let painted = d.info.as_ref().is_some_and(|i| paint_profile_background(ui, t, full, i.background.as_deref(), i.background_video.as_deref(), i.background_full));
@@ -696,6 +725,9 @@ fn friend_row(ui: &mut Ui, t: &Theme, p: &Persona) -> egui::Response {
 
 /// A titled box in the main column ("Recent Activity", "Comments").
 pub(crate) fn section<R>(ui: &mut Ui, t: &Theme, title: &str, note: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    if t.is_client(ui::theme::Area::Profile) {
+        return like_client::section(ui, t, title, note, add);
+    }
     w::titled_box(ui, t, &t.components.profile_box, title, note, |ui| {
         ui.spacing_mut().item_spacing.y = t.spacing.sm + 3.0;
         add(ui)
@@ -838,18 +870,31 @@ impl Profile {
         section(ui, t, t!("Game collection"), "", |ui| {
             inset(ui, t, |ui| {
                 ui.spacing_mut().item_spacing.y = t.spacing.md + 1.0;
-                ui.horizontal_top(|ui| {
-                    let each = ui.available_width() / stats.len().max(4) as f32;
-                    ui.add_space(((ui.available_width() - each * stats.len() as f32) / 2.0).max(0.0));
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    for (value, label) in &stats {
-                        ui.allocate_ui_with_layout(vec2(each, 0.0), Layout::top_down(Align::Center), |ui| {
-                            ui.set_width(each);
-                            ui.label(w::heading_m(t, value, t.text));
-                            ui.label(w::body_l(t, label, t.text_dim));
-                        });
-                    }
-                });
+                if t.is_client(ui::theme::Area::Profile) {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(t.px(43.0), t.px(4.0));
+                        for (value, label) in &stats {
+                            ui.vertical(|ui| {
+                                let value = value.parse().map(super::store::thousands).unwrap_or_else(|_| value.clone());
+                                ui.label(w::text(value, t.px(32.0), t.on_accent));
+                                ui.label(w::text(label, t.px(16.0), t.text_dim));
+                            });
+                        }
+                    });
+                } else {
+                    ui.horizontal_top(|ui| {
+                        let each = ui.available_width() / stats.len().max(4) as f32;
+                        ui.add_space(((ui.available_width() - each * stats.len() as f32) / 2.0).max(0.0));
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        for (value, label) in &stats {
+                            ui.allocate_ui_with_layout(vec2(each, 0.0), Layout::top_down(Align::Center), |ui| {
+                                ui.set_width(each);
+                                ui.label(w::heading_m(t, value, t.text));
+                                ui.label(w::body_l(t, label, t.text_dim));
+                            });
+                        }
+                    });
+                }
                 let gap = t.spacing.md;
                 let tile_w = (ui.available_width() - gap * 4.0) / 5.0;
                 for row in games.chunks(5).take(2) {
@@ -953,55 +998,59 @@ impl Profile {
         }
     }
 
-    /// Profile comments, with posting. Respects profiles that hide or turn
-    /// off comments (Steam answers with the reason, which is shown).
+    /// Draw only the wall Steam made available to this viewer.
     fn comments(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, mine: bool) {
-        if self.comments_requested.insert(id) {
+        if id == 0 {
+            return;
+        }
+        if !self.comments_loading.contains(&id) && self.comments_requested.insert(id) {
+            self.comments_loading.insert(id);
+            self.comment_start.remove(&id);
             ctx.send(Command::LoadComments { steam_id: id, start: 0 });
         }
-        let data = ctx.state.comments.get(&id).cloned();
-        let note = match &data {
-            Some(Ok(c)) if c.total == 0 => t!("No comments yet").to_string(),
-            Some(Ok(c)) => t!("{n} comments", n = c.total).to_string(),
-            _ => String::new(),
+        let loading = self.comments_loading.contains(&id);
+        if loading && !self.comment_start.contains_key(&id) {
+            return;
+        }
+        let wall = match ctx.state.comments.get(&id).cloned() {
+            Some(Ok(Some(wall))) => wall,
+            Some(Err(_)) if !loading => {
+                ui.horizontal(|ui| {
+                    ui.label(w::body_s(t, t!("Comments aren't available"), t.text_dim));
+                    if w::icon_button(ui, t, icons::REFRESH, t!("Refresh"), false, 0).clicked() {
+                        self.comments_requested.remove(&id);
+                        ui.ctx().request_repaint();
+                    }
+                });
+                return;
+            }
+            _ => return,
         };
+        let data = wall.page;
+        let note = if data.total == 0 { t!("No comments yet").to_string() } else { t!("{n} comments", n = data.total).to_string() };
         section(ui, t, t!("Comments"), &note, |ui| {
-            let data = match data {
-                None => return loading_rows(ui, t, 2, t.dense(44.0)),
-                Some(Err(e)) => {
-                    let why = if e.to_lowercase().contains("private") {
-                        t!("This profile's comments are private.").to_string()
-                    } else {
-                        t!("Comments aren't available on this profile: {reason}", reason = i18n::tr_dyn(&e))
-                    };
-                    ui.horizontal(|ui| {
-                        ui.label(w::body_m(t, icons::LOCK_SIMPLE, t.text_faint));
-                        ui.label(w::body_m(t, why, t.text_dim));
-                    });
-                    return;
-                }
-                Some(Ok(c)) => c,
-            };
             // Composer: your picture and the field, like the design.
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = t.spacing.md - 1.0;
-                let me = ctx.state.persona(ctx.state.steam_id);
-                let size = t.height_of(&t.components.input, 34.0).max(t.dense(41.0));
-                let (av, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
-                if !w::paint_cover(ui, av, &art::avatar(me.avatar_hash.as_deref()), t.corner_small()) {
-                    w::skeleton(ui, t, av, t.corner_small());
-                }
-                ui.painter().rect_stroke(av, t.corner_small(), Stroke::new(t.dense(2.0), t.text_dim), egui::StrokeKind::Inside);
-                let hint = if mine { t!("Write a comment on your profile…") } else { t!("Add a comment…") };
-                let rows = if self.comment_draft.is_empty() { 1 } else { 3 };
-                let width = ui.available_width();
-                w::text_input(ui, t, &mut self.comment_draft, hint, width, rows);
-            });
-            if !self.comment_draft.is_empty() {
+            if wall.can_post {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = t.spacing.md - 1.0;
+                    let me = ctx.state.persona(ctx.state.steam_id);
+                    let size = t.height_of(&t.components.input, 34.0).max(t.dense(41.0));
+                    let (av, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+                    if !w::paint_cover(ui, av, &art::avatar(me.avatar_hash.as_deref()), t.corner_small()) {
+                        w::skeleton(ui, t, av, t.corner_small());
+                    }
+                    ui.painter().rect_stroke(av, t.corner_small(), Stroke::new(t.dense(2.0), t.text_dim), egui::StrokeKind::Inside);
+                    let hint = if mine { t!("Write a comment on your profile…") } else { t!("Add a comment…") };
+                    let rows = if self.comment_draft.is_empty() { 1 } else { 3 };
+                    let width = ui.available_width();
+                    w::text_input(ui, t, &mut self.comment_draft, hint, width, rows);
+                });
+            }
+            if wall.can_post && !self.comment_draft.is_empty() {
                 ui.horizontal(|ui| {
                     let text = self.comment_draft.trim().to_string();
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_enabled_ui(!text.is_empty() && text.chars().count() <= 1000, |ui| {
+                        ui.add_enabled_ui(!loading && !text.is_empty() && text.chars().count() <= 1000, |ui| {
                             if w::button(ui, t, Some(icons::SEND), t!("Post comment"), w::Kind::Primary, w::Size::Sm).clicked() {
                                 ctx.send(Command::PostComment { steam_id: id, text });
                             }
@@ -1043,7 +1092,7 @@ impl Profile {
                                     });
                                 }
                             });
-                            w::markup_label(ui, c.html.trim(), t.typography.body_m.size, t.text);
+                            super::hub::rich::profile_comment(ui, t, &c.html);
                         });
                     });
                 });
@@ -1053,7 +1102,7 @@ impl Profile {
             if data.total as usize > data.items.len() {
                 ui.horizontal(|ui| {
                     let mut go = None;
-                    ui.add_enabled_ui(start > 0, |ui| {
+                    ui.add_enabled_ui(!loading && start > 0, |ui| {
                         if w::button(ui, t, Some(icons::CARET_LEFT), t!("Newer"), w::Kind::Ghost, w::Size::Sm).clicked() {
                             go = Some(start.saturating_sub(20));
                         }
@@ -1061,18 +1110,19 @@ impl Profile {
                     let page = start / 20 + 1;
                     let pages = data.total.div_ceil(20).max(1);
                     ui.label(w::body_s(t, t!("Page {page} of {pages}", page = page, pages = pages), t.text_dim));
-                    ui.add_enabled_ui(start + 20 < data.total, |ui| {
+                    ui.add_enabled_ui(!loading && start + 20 < data.total, |ui| {
                         if w::button(ui, t, Some(icons::CARET_RIGHT), t!("Older"), w::Kind::Ghost, w::Size::Sm).clicked() {
                             go = Some(start + 20);
                         }
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if w::icon_button(ui, t, icons::REFRESH, t!("Refresh"), false, 0).clicked() {
+                        if ui.add_enabled_ui(!loading, |ui| w::icon_button(ui, t, icons::REFRESH, t!("Refresh"), false, 0)).inner.clicked() {
                             go = Some(0);
                         }
                     });
                     if let Some(s) = go {
                         self.comment_start.insert(id, s);
+                        self.comments_loading.insert(id);
                         ctx.send(Command::LoadComments { steam_id: id, start: s });
                     }
                 });
@@ -1279,7 +1329,7 @@ fn their_actions(ui: &mut Ui, t: &Theme, d: &FrameData, go: &mut Vec<Go>) {
         if w::menu_item(ui, t, icons::BACKPACK, t!("Inventory")).clicked() {
             go.push(Go::Nav("profile", Some(format!("{id}/inventory"))));
         }
-        ui.separator();
+        w::menu_line(ui, t);
         if rel == Relationship::Friend && w::menu_item_tinted(ui, t, icons::USER, t!("Remove friend"), Some(t.danger)).clicked() {
             ui.ctx().data_mut(|m| m.insert_temp(confirm_id(id), Confirm::Remove));
         }
@@ -1329,7 +1379,7 @@ fn confirm(ui: &mut Ui, t: &Theme, d: &FrameData, go: &mut Vec<Go>) {
     let key = confirm_id(d.id);
     let Some(what) = ui.ctx().data(|m| m.get_temp::<Confirm>(key)) else { return };
     let mut close = false;
-    egui::Modal::new(key.with("modal")).show(ui.ctx(), |ui| {
+    crate::client_look::modal(t, key.with("modal")).show(ui.ctx(), |ui| {
         ui.set_width(t.dense(400.0));
         let (title, body, label, cmd) = match what {
             Confirm::Remove => (t!("Remove {name} from your friends?", name = d.name.as_str()), String::new(), t!("Remove friend"), Command::RemoveFriend { steam_id: d.id }),
@@ -1340,18 +1390,18 @@ fn confirm(ui: &mut Ui, t: &Theme, d: &FrameData, go: &mut Vec<Go>) {
                 Command::BlockFriend { steam_id: d.id, block: true },
             ),
         };
-        ui.add(egui::Label::new(w::heading_s(t, title, t.text)).wrap());
+        crate::client_look::title(ui, t, w::heading_s(t, title, t.text));
         if !body.is_empty() {
             ui.add_space(t.spacing.xs);
             ui.add(egui::Label::new(w::body_m(t, body, t.text_dim)).wrap());
         }
         ui.add_space(t.spacing.lg);
-        ui.horizontal(|ui| {
-            if w::button(ui, t, None, label, w::Kind::Danger, w::Size::Md).clicked() {
+        crate::client_look::button_row(ui, t, |ui| {
+            if crate::client_look::action(ui, t, None, label, w::Kind::Danger, w::Size::Md).clicked() {
                 go.push(Go::Send(cmd));
                 close = true;
             }
-            if w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked() {
+            if crate::client_look::action(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked() {
                 close = true;
             }
         });

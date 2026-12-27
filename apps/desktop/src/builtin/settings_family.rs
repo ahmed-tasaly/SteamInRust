@@ -305,7 +305,7 @@ impl FamilyManager {
         let width = t.dense(500.0).min(ui.ctx().content_rect().width() - t.spacing.xl * 2.0);
         // Tall dialogs scroll in a short window, so the buttons stay reachable.
         let tallest = (ui.ctx().content_rect().height() - t.spacing.xl * 4.0).max(t.dense(200.0));
-        let frame = egui::Frame::popup(ui.style()).inner_margin(egui::Margin::same(t.spacing.lg as i8));
+        let frame = if w::client_menus(t) { crate::client_look::dialog_frame(t) } else { egui::Frame::popup(ui.style()).inner_margin(egui::Margin::same(t.spacing.lg as i8)) };
         egui::Modal::new(egui::Id::unique("family-dialog")).frame(frame).show(ui.ctx(), |ui| {
             ui.set_width(width);
             egui::ScrollArea::vertical().id_salt("family-dialog-body").max_height(tallest).show(ui, |ui| {
@@ -315,21 +315,21 @@ impl FamilyManager {
                     Dialog::Invite { family, who, role } => self.invite_dialog(ui, t, ctx, status, *family, who, role, &mut send, &mut close),
                     Dialog::CancelInvite { family, steam_id } => {
                         let name = ctx.state.persona(*steam_id).display_name();
-                        ui.label(w::heading_m(t, t!("Cancel {name}'s invitation?", name = name), t.text));
+                        crate::client_look::title(ui, t, w::heading_m(t, t!("Cancel {name}'s invitation?", name = name), t.text));
                         rule(ui, t, t!("They won't be able to accept it. No cooldown starts, and you can invite them again."), t.text_dim);
                         let action = FamilyAction::CancelInvite { family: *family, steam_id: *steam_id };
                         self.buttons(ui, t, t!("Cancel invite"), w::Kind::Danger, true, action, &mut send, &mut close);
                     }
                     Dialog::Decline(i) => {
                         let name = ctx.state.persona(i.inviter).display_name();
-                        ui.label(w::heading_m(t, t!("Decline {name}'s invitation?", name = name), t.text));
+                        crate::client_look::title(ui, t, w::heading_m(t, t!("Decline {name}'s invitation?", name = name), t.text));
                         rule(ui, t, t!("You won't join this family. No cooldown starts."), t.text_dim);
                         let action = FamilyAction::Decline { family: i.family };
                         self.buttons(ui, t, t!("Decline"), w::Kind::Danger, true, action, &mut send, &mut close);
                     }
                     Dialog::Accept(i) => {
                         let name = ctx.state.persona(i.inviter).display_name();
-                        ui.label(w::heading_m(t, t!("Join {name}'s family?", name = name), t.text));
+                        crate::client_look::title(ui, t, w::heading_m(t, t!("Join {name}'s family?", name = name), t.text));
                         ui.label(w::body_m(t, t!("You'd join as: {role}", role = role_name(i.role)), t.text));
                         rule(ui, t, t!("Once you accept, you can't join a different Steam Family for one year, even if you leave."), t.away);
                         rule(ui, t, t!("Only join people you know and trust, in your household."), t.text_dim);
@@ -347,7 +347,7 @@ impl FamilyManager {
                     }
                     Dialog::Remove { family, member } => {
                         let name = ctx.state.persona(member.steam_id).display_name();
-                        ui.label(w::heading_m(t, t!("Remove {name} from the family?", name = name), t.text));
+                        crate::client_look::title(ui, t, w::heading_m(t, t!("Remove {name} from the family?", name = name), t.text));
                         rule(ui, t, t!("Their games leave the family library, and they can't borrow this family's games."), t.text_dim);
                         if member.cooldown > 0 {
                             rule(ui, t, &t!("They can't join another family until {date} ({days} days).", date = date_in(member.cooldown), days = days(member.cooldown)), t.away);
@@ -362,7 +362,7 @@ impl FamilyManager {
                         self.buttons(ui, t, t!("Remove from family"), w::Kind::Danger, ok, action, &mut send, &mut close);
                     }
                     Dialog::Leave { family, cooldown } => {
-                        ui.label(w::heading_m(t, t!("Leave this family?"), t.text));
+                        crate::client_look::title(ui, t, w::heading_m(t, t!("Leave this family?"), t.text));
                         rule(ui, t, t!("Your games leave the family library, and you can't borrow this family's games."), t.text_dim);
                         if *cooldown > 0 {
                             rule(ui, t, &t!("You can't join another family until {date} ({days} days).", date = date_in(*cooldown), days = days(*cooldown)), t.away);
@@ -408,13 +408,13 @@ impl FamilyManager {
             wrapped(ui, w::body_m(t, e, t.danger));
         }
         ui.add_space(t.spacing.sm);
-        ui.horizontal(|ui| {
+        crate::client_look::button_row(ui, t, |ui| {
             if self.busy {
                 ui.add(egui::Spinner::new().size(t.typography.heading_s.size).color(t.accent));
-            } else if ui.add_enabled_ui(enabled, |ui| w::button(ui, t, None, label, kind, w::Size::Md)).inner.clicked() {
+            } else if ui.add_enabled_ui(enabled, |ui| crate::client_look::action(ui, t, None, label, kind, w::Size::Md)).inner.clicked() {
                 *send = Some(action);
             }
-            if w::button(ui, t, None, t!("Not now"), w::Kind::Ghost, w::Size::Md).clicked() {
+            if crate::client_look::action(ui, t, None, t!("Not now"), w::Kind::Ghost, w::Size::Md).clicked() {
                 *close = true;
             }
         });
@@ -422,7 +422,7 @@ impl FamilyManager {
 
     #[allow(clippy::too_many_arguments)]
     fn invite_dialog(&mut self, ui: &mut Ui, t: &Theme, ctx: &Ctx, status: &FamilyStatus, family: u64, who: &mut Option<SteamId>, role: &mut FamilyRole, send: &mut Option<FamilyAction>, close: &mut bool) {
-        ui.label(w::heading_m(t, t!("Invite to your family"), t.text));
+        crate::client_look::title(ui, t, w::heading_m(t, t!("Invite to your family"), t.text));
         let former = status.family.as_ref().map(|f| f.former.clone()).unwrap_or_default();
         if let Some(InviteBlock::SlotCooldown(s)) = status.invite_block() {
             wrapped(ui, w::body_m(t, t!("You can't invite new members for {days} more days. Former members can still be invited back.", days = days(s)), t.away));
@@ -479,7 +479,7 @@ impl FamilyManager {
     #[allow(clippy::too_many_arguments)]
     fn waiting_dialog(&mut self, ui: &mut Ui, t: &Theme, action: &FamilyAction, outcome: FamilyOutcome, invite: Option<&FamilyInvite>, send: &mut Option<FamilyAction>, close: &mut bool) {
         let joining = matches!(action, FamilyAction::Accept { .. } | FamilyAction::ConfirmJoin { .. });
-        ui.label(w::heading_m(t, if joining { t!("Confirm joining the family") } else { t!("Confirm the invitation") }, t.text));
+        crate::client_look::title(ui, t, w::heading_m(t, if joining { t!("Confirm joining the family") } else { t!("Confirm the invitation") }, t.text));
         match (outcome, joining) {
             (FamilyOutcome::ConfirmOnPhone, true) => wrapped(ui, w::body_m(t, t!("Steam sent a request to your Steam Mobile app. Approve it there to join this family."), t.text)),
             (FamilyOutcome::ConfirmOnPhone, false) => wrapped(ui, w::body_m(t, t!("Steam sent a request to your Steam Mobile app. Approve it there to send this invitation."), t.text)),
@@ -512,13 +512,13 @@ impl FamilyManager {
                 let code = parse_code(&self.code);
                 if self.busy {
                     ui.add(egui::Spinner::new().size(t.typography.heading_s.size).color(t.accent));
-                } else if ui.add_enabled_ui(code.is_some() && invite.is_some(), |ui| w::button(ui, t, None, t!("Confirm"), w::Kind::Primary, w::Size::Md)).inner.clicked() {
+                } else if ui.add_enabled_ui(code.is_some() && invite.is_some(), |ui| crate::client_look::action(ui, t, None, t!("Confirm"), w::Kind::Primary, w::Size::Md)).inner.clicked() {
                     if let (Some(code), Some(i)) = (code, invite) {
                         *send = Some(FamilyAction::ConfirmJoin { family: i.family, invite_id: i.invite_id, code });
                     }
                 }
             }
-            if w::button(ui, t, None, t!("Close"), w::Kind::Ghost, w::Size::Md).clicked() {
+            if crate::client_look::action(ui, t, None, t!("Close"), w::Kind::Ghost, w::Size::Md).clicked() {
                 *close = true;
             }
         });

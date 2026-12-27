@@ -14,6 +14,7 @@
 use ui::widgets::EditMenu;
 use i18n::t;
 use crate::app::SteamApp;
+use crate::power::Power;
 use client::Command;
 use egui::{Align, Align2, Color32, CornerRadius, Key, Layout, Margin, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use extensions::Action;
@@ -21,9 +22,15 @@ use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use model::{AppId, Persona, PersonaState, SteamId, art};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
 use ui::{Theme, icons, widgets as w};
+
+/// The overlay's shortcut until the player picks another one (Steam's).
+pub const DEFAULT_HOTKEY: &str = "shift+Tab";
+
+/// The key that takes a screenshot until the player picks another one (Steam's).
+pub const DEFAULT_SCREENSHOT_KEY: &str = "F12";
 
 /// The overlay's windows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -37,10 +44,12 @@ enum Win {
     Community,
     /// The game's store page.
     Store,
+    /// Leave the game, SteamInRust or the PC.
+    Power,
 }
 
 impl Win {
-    const ALL: [Win; 7] = [Win::Overview, Win::Achievements, Win::Friends, Win::Chat, Win::Notes, Win::Community, Win::Store];
+    const ALL: [Win; 8] = [Win::Overview, Win::Achievements, Win::Friends, Win::Chat, Win::Notes, Win::Community, Win::Store, Win::Power];
 }
 
 #[derive(Clone, Copy)]
@@ -55,13 +64,15 @@ pub struct Overlay {
     pub open: bool,
     manager: Option<GlobalHotKeyManager>,
     hotkey: HotKey,
+    /// `hotkey.id()`, so only our shortcut's events count.
+    hotkey_id: Arc<AtomicU32>,
     registered: bool,
     /// The overlay is turned on for the running game.
     enabled: bool,
     /// When the foreground window was last checked.
     checked: Option<Instant>,
     /// The game's window was in front at the last check.
-    game_front: bool,
+    pub(crate) game_front: bool,
     pressed: Arc<AtomicBool>,
     pub game: Option<(AppId, Instant)>,
     chat_with: Option<SteamId>,
@@ -69,7 +80,9 @@ pub struct Overlay {
     notes: String,
     search: String,
     show_offline: bool,
-    wins: [WinState; 7],
+    wins: [WinState; 8],
+    /// Something in the Power window was pressed once, and when: again confirms.
+    power_asked: Option<(Leave, Instant)>,
     /// Focus was given to the overlay since it opened.
     focused: bool,
     /// The window that had focus when the overlay opened (the game), so it
@@ -86,22 +99,31 @@ pub struct Overlay {
     /// Game whose store page the Store window shows, and whether the store
     /// page was pointed at it yet.
     store_app: Option<(AppId, bool)>,
-    /// `--overlay-open=guides|discussions|hub|store|achievements`: a window to
+    /// `--overlay-open=guides|discussions|hub|store|achievements|power`: a window to
     /// open for previews.
     preview: Option<String>,
     /// The running game draws the overlay itself.
     pub ingame: Option<crate::ingame::Session>,
     /// Actions from in-game overlay frames, for the main window to apply.
-    pending: Vec<Action>,
+    pub(crate) pending: Vec<Action>,
+    /// True when the overlay was opened in Big Picture / via controller Guide.
+    pad_mode: bool,
+    /// Queued controller presses while the overlay is open.
+    pad_queue: Vec<crate::bigpicture::input::Press>,
+    /// Active tab in the Big Picture overlay (0 menu, 1 friends, 2 achievements, 3 notes).
+    pad_tab: usize,
+    /// Focused item inside the active Big Picture overlay tab.
+    pad_focus: usize,
 }
 
 impl Overlay {
     pub fn new(ctx: &egui::Context) -> Self {
         let pressed = Arc::new(AtomicBool::new(false));
+        let hotkey_id = Arc::new(AtomicU32::new(0));
         let manager = GlobalHotKeyManager::new().map_err(|e| tracing::warn!("global hotkeys unavailable: {e}")).ok();
-        let (flag, repaint) = (pressed.clone(), ctx.clone());
+        let (flag, repaint, id) = (pressed.clone(), ctx.clone(), hotkey_id.clone());
         GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
-            if e.state == HotKeyState::Pressed {
+            if e.state == HotKeyState::Pressed && e.id == id.load(Ordering::Relaxed) {
                 flag.store(true, Ordering::Relaxed);
                 repaint.request_repaint();
             }
@@ -109,22 +131,25 @@ impl Overlay {
         // A game's in-game overlay sent something: run the UI.
         let main = ctx.clone();
         client::ingame::set_waker(move || {
-            // A new game is picked up by the main window; after that its
-            // input only wakes the overlay's helper window.
+            // A new game is picked up by the main window, which then opens
+            // the overlay's helper window (waking that one too early showed
+            // an empty window); after that its input only wakes the helper.
             if client::ingame::has_new() {
                 main.request_repaint();
+            } else {
+                crate::ingame::wake(&main, std::time::Duration::ZERO);
             }
-            crate::ingame::wake(&main, std::time::Duration::ZERO);
         });
         let closed = WinState { open: false, pinned: false, opacity: 0.85 };
-        let mut wins = [closed; 7];
+        let mut wins = [closed; 8];
         // Like Steam: the game overview and friends open by default.
         wins[Win::Overview as usize].open = true;
         wins[Win::Friends as usize].open = true;
         Self {
             open: false,
             manager,
-            hotkey: HotKey::new(Some(Modifiers::SHIFT), Code::Tab),
+            hotkey: DEFAULT_HOTKEY.parse().unwrap_or(HotKey::new(Some(Modifiers::SHIFT), Code::Tab)),
+            hotkey_id,
             registered: false,
             enabled: false,
             checked: None,
@@ -137,6 +162,7 @@ impl Overlay {
             search: String::new(),
             show_offline: false,
             wins,
+            power_asked: None,
             focused: false,
             game_window: 0,
             passthrough: None,
@@ -147,7 +173,30 @@ impl Overlay {
             preview: std::env::args().find_map(|a| a.strip_prefix("--overlay-open=").map(String::from)),
             ingame: None,
             pending: Vec::new(),
+            pad_mode: false,
+            pad_queue: Vec::new(),
+            pad_tab: 0,
+            pad_focus: 0,
         }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn open_from_pad(&mut self) {
+        self.pad_mode = true;
+        self.pad_tab = 0;
+        self.pad_focus = 0;
+        self.pad_queue.clear();
+        if !self.open {
+            self.toggle();
+        }
+    }
+
+    pub fn push_pad_presses(&mut self, presses: Vec<crate::bigpicture::input::Press>) {
+        self.pad_mode = true;
+        self.pad_queue.extend(presses);
     }
 
     /// Shift+Tab is only grabbed while the game's own window is in front
@@ -160,23 +209,53 @@ impl Overlay {
         self.checked = None;
     }
 
-    /// Register Shift+Tab only while the game is the focused window (or the
-    /// overlay is open, so Shift+Tab can close it).
+    /// Change the shortcut that opens the overlay (`"shift+Tab"`).
+    pub fn set_hotkey(&mut self, spec: &str) {
+        let Ok(hotkey) = spec.parse::<HotKey>() else {
+            tracing::warn!("overlay: \"{spec}\" is not a shortcut I can use");
+            return;
+        };
+        if hotkey == self.hotkey {
+            return;
+        }
+        tracing::info!("overlay: shortcut is now {hotkey}");
+        if self.registered {
+            if let Some(m) = &self.manager {
+                let _ = m.unregister(self.hotkey);
+            }
+            self.registered = false;
+            self.hotkey_id.store(0, Ordering::Relaxed);
+        }
+        self.hotkey = hotkey;
+        self.checked = None;
+    }
+
+    /// Register the shortcut only while the game is the focused window (or the
+    /// overlay is open, so it can close it).
     fn sync_hotkey(&mut self, game_dir: Option<&std::path::Path>) {
         if self.checked.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(400)) {
             return;
         }
         self.checked = Some(Instant::now());
         self.game_front = self.game.is_some() && game_dir.is_some_and(foreground_is_in);
-        // A game drawing the overlay itself handles Shift+Tab; grabbing it
+        // A game drawing the overlay itself handles the shortcut; grabbing it
         // here would keep it from the game.
         let want = self.enabled && self.game.is_some() && self.ingame.is_none() && (self.open || self.game_front);
         let Some(m) = &self.manager else { return };
         if want && !self.registered {
-            self.registered = m.register(self.hotkey).map_err(|e| tracing::warn!("Shift+Tab: {e}")).is_ok();
+            match m.register(self.hotkey) {
+                Ok(()) => {
+                    self.registered = true;
+                    self.hotkey_id.store(self.hotkey.id(), Ordering::Relaxed);
+                    tracing::info!("overlay: {} grabbed for this game", self.hotkey);
+                }
+                Err(e) => tracing::warn!("overlay: {e}"),
+            }
         } else if !want && self.registered {
             let _ = m.unregister(self.hotkey);
             self.registered = false;
+            self.hotkey_id.store(0, Ordering::Relaxed);
+            tracing::info!("overlay: {} let go", self.hotkey);
         }
     }
 
@@ -196,6 +275,7 @@ impl Overlay {
                 let _ = m.unregister(self.hotkey);
             }
             self.registered = false;
+            self.hotkey_id.store(0, Ordering::Relaxed);
         }
     }
 
@@ -209,12 +289,16 @@ impl Overlay {
             mac::set_accessory(true);
             self.open = true;
             self.focused = false;
+            self.pad_focus = 0;
+            self.pad_queue.clear();
             self.game_window = foreground_window();
         }
     }
 
     fn close(&mut self) {
         self.open = false;
+        self.pad_mode = false;
+        self.pad_queue.clear();
         #[cfg(target_os = "macos")]
         mac::set_accessory(false);
         // Give the keyboard back to the game.
@@ -491,8 +575,9 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
         if app.overlay.game.is_some_and(|(id, _)| id != conn.app_id) {
             tracing::info!("in-game overlay from app {} while {:?} runs; using it anyway", conn.app_id, app.overlay.game);
         }
+        tracing::info!("in-game overlay connected: app {} (pid {}), {}x{}", conn.app_id, conn.pid, conn.size.0, conn.size.1);
         app.overlay.ingame = Some(crate::ingame::Session::new(conn, ctx, &app._rt, &app.prefs.theme));
-        // Let go of Shift+Tab now: the game handles it.
+        // Let go of the shortcut now: the game handles it.
         app.overlay.checked = None;
         app.overlay.open = false;
     }
@@ -550,12 +635,16 @@ fn ingame_frame(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Actio
     let fps = s.fps.filter(|_| corner != crate::builtin::settings::FpsCorner::Off);
     // With the overlay open there's a pointer, so the notice stays to be clicked.
     let shot = s.shot.filter(|(ok, at)| at.elapsed() < if active && *ok { SHOT_NOTICE_OPEN } else { SHOT_NOTICE });
-    let draw = active || app.overlay.any_pinned() || fps.is_some() || shot.is_some();
+    let saver = app.bigpicture.over_game.inside();
+    let draw = active || app.overlay.any_pinned() || fps.is_some() || shot.is_some() || saver;
     let mut close = false;
     let mut open_shots = false;
     s.run(ctx, draw, |ui| {
         close |= content(app, ui, &t, actions, active);
         open_shots = ingame_extras(ui, &t, corner, fps, shot, active);
+        if saver {
+            crate::bigpicture::over_game::in_game(app, ui);
+        }
     });
     if close {
         app.overlay.open = false;
@@ -686,6 +775,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
     if app.overlay.pressed.swap(false, Ordering::Relaxed) {
         app.overlay.toggle();
     }
+    crate::bigpicture::over_game::tick(app, ctx);
     let active = app.overlay.open;
     let ingame = app.overlay.ingame.is_some();
     // Pinned windows only float over the game, not over other apps.
@@ -699,6 +789,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
         match what.as_str() {
             "store" => open_store(app, id),
             "achievements" => app.overlay.win_mut(Win::Achievements).open = true,
+            "power" => app.overlay.win_mut(Win::Power).open = true,
             "guides" => open_community(app, View::Guides(id), true),
             "discussions" => open_community(app, View::Forum { app: id, forum: String::new() }, true),
             _ => open_community(app, View::Hub { app: id, tab: HubTab::All }, true),
@@ -712,6 +803,16 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
         return;
     }
     let viewport = egui::ViewportId::from_hash_of("steam-rs-overlay");
+    // Auto-close if the user Alt+Tab'd away from the game so the topmost
+    // transparent overlay doesn't stay stuck over other apps (#304).
+    if active && app.overlay.focused && app.overlay.game.is_some() && !app.overlay.game_front {
+        let overlay_focused = ctx.input(|i| i.raw.viewports.get(&viewport).and_then(|v| v.focused)).unwrap_or(false);
+        if !overlay_focused {
+            app.overlay.close();
+            app.overlay.passthrough = None;
+            return;
+        }
+    }
     // Not true fullscreen: Windows turns a window that exactly covers the
     // screen into exclusive fullscreen, which drops transparency (the game
     // went black). One pixel short keeps it a normal see-through window.
@@ -749,9 +850,13 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
     });
 }
 
-/// The overlay itself: the dimmed game, the top bar and the windows. Shared
-/// by the window overlay and the in-game one. Returns true to close.
+/// The overlay itself: the dimmed game, the top bar and the windows (or the
+/// controller-friendly Big Picture overlay when in Big Picture / pad mode).
+/// Shared by the window overlay and the in-game one. Returns true to close.
 fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>, active: bool) -> bool {
+    if active && (app.bigpicture.active || app.overlay.pad_mode) {
+        return bp_overlay_content(app, ui, t, actions);
+    }
     let close = active && ui.input(|i| i.key_pressed(Key::Escape) || (i.modifiers.shift && i.key_pressed(Key::Tab)) || i.viewport().close_requested());
     // Dim the game, like Steam does (nothing but pinned windows when closed).
     let fill = if active { Color32::from_black_alpha(150) } else { Color32::TRANSPARENT };
@@ -768,8 +873,206 @@ fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
     notes_window(app, &ctx, t);
     community_window(app, &ctx, t, actions);
     store_window(app, &ctx, t, actions);
+    power_window(app, &ctx, t);
     // The clock and session time.
     ctx.request_repaint_after(std::time::Duration::from_secs(1));
+    close
+}
+
+/// Controller-friendly Big Picture in-game overlay (LB/RB tabs, D-pad/stick
+/// navigation, A select, B / Guide close).
+fn bp_overlay_content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>) -> bool {
+    use crate::bigpicture::focus::Dir;
+    use crate::bigpicture::input::Press;
+
+    let mut close = ui.input(|i| i.key_pressed(Key::Escape) || (i.modifiers.shift && i.key_pressed(Key::Tab)) || i.viewport().close_requested());
+    let mut presses = std::mem::take(&mut app.overlay.pad_queue);
+    ui.input(|i| {
+        if i.key_pressed(Key::ArrowUp) { presses.push(Press::Move(Dir::Up)); }
+        if i.key_pressed(Key::ArrowDown) { presses.push(Press::Move(Dir::Down)); }
+        if i.key_pressed(Key::ArrowLeft) { presses.push(Press::Move(Dir::Left)); }
+        if i.key_pressed(Key::ArrowRight) { presses.push(Press::Move(Dir::Right)); }
+        if i.key_pressed(Key::Enter) { presses.push(Press::A); }
+    });
+
+    let tabs = [t!("Overview"), t!("Friends"), t!("Achievements"), t!("Notes")];
+    let mut activate = false;
+    for p in presses {
+        match p {
+            Press::Guide | Press::B => close = true,
+            Press::Lb => {
+                app.overlay.pad_tab = (app.overlay.pad_tab + tabs.len() - 1) % tabs.len();
+                app.overlay.pad_focus = 0;
+            }
+            Press::Rb => {
+                app.overlay.pad_tab = (app.overlay.pad_tab + 1) % tabs.len();
+                app.overlay.pad_focus = 0;
+            }
+            Press::Move(Dir::Up | Dir::Left) => {
+                app.overlay.pad_focus = app.overlay.pad_focus.saturating_sub(1);
+            }
+            Press::Move(Dir::Down | Dir::Right) => {
+                app.overlay.pad_focus = app.overlay.pad_focus.saturating_add(1);
+            }
+            Press::A => activate = true,
+            _ => {}
+        }
+    }
+
+    let tab = app.overlay.pad_tab;
+    let game_id = app.overlay.game.map(|(id, _)| id);
+    let session = app.overlay.game.map(|(_, since)| session_text(since)).unwrap_or_default();
+    let game_name = game_id.and_then(|id| app.state.app_name(id)).unwrap_or("").to_string();
+
+    egui::CentralPanel::default().frame(egui::Frame::new().fill(t.overlay_dark(3))).show(ui, |ui| {
+        let full = ui.max_rect();
+        let panel_w = (full.width() - 80.0).clamp(420.0, 920.0);
+        let panel_h = (full.height() - 80.0).clamp(360.0, 680.0);
+        let panel = Rect::from_center_size(full.center(), vec2(panel_w, panel_h));
+        ui.painter().rect_filled(panel, t.corner(), t.bg);
+        ui.painter().rect_stroke(panel, t.corner(), Stroke::new(1.5, t.border), egui::StrokeKind::Inside);
+
+        let mut c = ui.new_child(egui::UiBuilder::new().max_rect(panel.shrink(28.0)).layout(Layout::top_down(Align::Min)));
+        // Header: game name, session time, clock.
+        c.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(w::heading_m(t, if game_name.is_empty() { t!("Big Picture Overlay") } else { &game_name }, t.text));
+                if !session.is_empty() {
+                    ui.label(w::body_m(t, format!("{}  {}", icons::CLOCK, session), t.text_dim));
+                }
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(w::heading_s(t, clock(), t.text_dim));
+            });
+        });
+        c.add_space(16.0);
+        // Tab strip.
+        c.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(w::body_s(t, "LB", t.text_faint));
+            for (i, label) in tabs.iter().enumerate() {
+                let on = i == tab;
+                let fill = if on { t.accent } else { t.raised };
+                let fg = if on { t.text_on(t.accent) } else { t.text_dim };
+                let resp = ui.add(egui::Button::new(w::text_semibold(*label, 15.0, fg)).fill(fill).corner_radius(t.corner_small()).min_size(vec2(120.0, 38.0)));
+                if resp.clicked() {
+                    app.overlay.pad_tab = i;
+                    app.overlay.pad_focus = 0;
+                }
+            }
+            ui.label(w::body_s(t, "RB", t.text_faint));
+        });
+        c.add_space(18.0);
+
+        let body_h = (c.available_height() - 48.0).max(120.0);
+        egui::ScrollArea::vertical().id_salt(("bp-overlay-body", tab)).max_height(body_h).auto_shrink([false, false]).show(&mut c, |ui| {
+            ui.set_width(ui.available_width());
+            match tab {
+                0 => {
+                    let entries = [
+                        (icons::PLAY, t!("Resume game")),
+                        (icons::USERS, t!("Friends")),
+                        (icons::TROPHY, t!("Achievements")),
+                        (icons::NOTE, t!("Notes")),
+                        (icons::POWER, t!("Exit game")),
+                    ];
+                    app.overlay.pad_focus = app.overlay.pad_focus.min(entries.len() - 1);
+                    for (i, (icon, label)) in entries.iter().enumerate() {
+                        let focused = i == app.overlay.pad_focus;
+                        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::click());
+                        let fill = if focused || resp.hovered() { t.accent } else { t.raised };
+                        let fg = if focused || resp.hovered() { t.text_on(t.accent) } else { t.text };
+                        ui.painter().rect_filled(r, t.corner_small(), fill);
+                        ui.painter().text(pos2(r.left() + 20.0, r.center().y), Align2::LEFT_CENTER, *icon, w::font(20.0), fg);
+                        ui.painter().text(pos2(r.left() + 56.0, r.center().y), Align2::LEFT_CENTER, *label, w::font_semibold(17.0), fg);
+                        if resp.hovered() {
+                            app.overlay.pad_focus = i;
+                        }
+                        if resp.clicked() || (focused && activate) {
+                            match i {
+                                0 => close = true,
+                                1 => { app.overlay.pad_tab = 1; app.overlay.pad_focus = 0; }
+                                2 => { app.overlay.pad_tab = 2; app.overlay.pad_focus = 0; }
+                                3 => { app.overlay.pad_tab = 3; app.overlay.pad_focus = 0; }
+                                4 => {
+                                    app.overlay.win_mut(Win::Power).open = true;
+                                    app.overlay.pad_mode = false;
+                                }
+                                _ => {}
+                            }
+                        }
+                        ui.add_space(8.0);
+                    }
+                }
+                1 => {
+                    let friends = app.state.friend_list();
+                    let online: Vec<_> = friends.into_iter().filter(|p| p.state != model::PersonaState::Offline).collect();
+                    if online.is_empty() {
+                        ui.label(w::body_m(t, t!("No friends online."), t.text_dim));
+                    } else {
+                        app.overlay.pad_focus = app.overlay.pad_focus.min(online.len() - 1);
+                        for (i, p) in online.iter().enumerate() {
+                            let focused = i == app.overlay.pad_focus;
+                            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
+                            let fill = if focused || resp.hovered() { t.surface_hover } else { t.raised };
+                            ui.painter().rect_filled(r, t.corner_small(), fill);
+                            if focused {
+                                ui.painter().rect_stroke(r, t.corner_small(), Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
+                            }
+                            let av = Rect::from_center_size(pos2(r.left() + 30.0, r.center().y), vec2(36.0, 36.0));
+                            w::paint_presence_avatar(ui, t, av, &art::avatar(p.avatar_hash.as_deref()), Some(crate::shell::status_color(t, p)));
+                            ui.painter().text(pos2(av.right() + 14.0, r.center().y), Align2::LEFT_CENTER, p.display_name(), w::font_semibold(16.0), t.text);
+                            let unread = app.state.unread.get(&p.steam_id).copied().unwrap_or(0);
+                            if unread > 0 {
+                                w::badge(ui.painter(), t, pos2(r.right() - 24.0, r.center().y), unread);
+                            }
+                            if resp.clicked() || (focused && activate) {
+                                actions.push(Action::OpenChat(p.steam_id));
+                                actions.push(Action::MarkRead(p.steam_id));
+                                app.overlay.pad_mode = false;
+                                app.overlay.chat_with = Some(p.steam_id);
+                                app.overlay.win_mut(Win::Chat).open = true;
+                            }
+                            ui.add_space(6.0);
+                        }
+                    }
+                }
+                2 => {
+                    if let Some(Ok(list)) = game_id.and_then(|id| app.state.achievement_list.get(&id)) {
+                        let unlocked = list.iter().filter(|a| a.unlocked).count();
+                        ui.label(w::body_l(t, t!("{n} of {total} unlocked", n = unlocked, total = list.len()), t.text));
+                        ui.add_space(10.0);
+                        for a in list.iter().take(40) {
+                            let color = if a.unlocked { t.accent } else { t.text_dim };
+                            ui.horizontal(|ui| {
+                                ui.label(w::text(if a.unlocked { icons::TROPHY } else { icons::LOCK_SIMPLE }, 16.0, color));
+                                ui.label(w::body_m(t, &a.name, if a.unlocked { t.text } else { t.text_dim }));
+                            });
+                            ui.add_space(4.0);
+                        }
+                    } else {
+                        ui.label(w::body_m(t, t!("No achievements loaded yet."), t.text_dim));
+                    }
+                }
+                _ => {
+                    ui.add(egui::TextEdit::multiline(&mut app.overlay.notes).hint_text(t!("Write a note for yourself…")).desired_rows(10).desired_width(f32::INFINITY));
+                }
+            }
+        });
+
+        c.add_space(12.0);
+        c.separator();
+        c.add_space(8.0);
+        c.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 22.0;
+            ui.label(w::body_s(t, format!("A  {}", t!("Select")), t.text_dim));
+            ui.label(w::body_s(t, format!("B  {}", t!("Close")), t.text_dim));
+            ui.label(w::body_s(t, format!("LB / RB  {}", t!("Switch tab")), t.text_dim));
+            ui.label(w::body_s(t, format!("Guide  {}", t!("Close")), t.text_dim));
+        });
+    });
+
+    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
     close
 }
 
@@ -876,6 +1179,10 @@ fn top_strip(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
     if w::icon_button(&mut r, t, icons::X, t!("Close (Shift+Tab)"), false, 0).clicked() {
         app.overlay.close();
     }
+    if w::icon_button(&mut r, t, icons::POWER, t!("Power"), app.overlay.win(Win::Power).open, 0).clicked() {
+        let s = app.overlay.win_mut(Win::Power);
+        s.open = !s.open;
+    }
     r.add_space(10.0);
     r.vertical(|ui| {
         ui.with_layout(Layout::top_down(Align::Max), |ui| {
@@ -956,6 +1263,10 @@ fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         close = w::icon_button(ui, t, icons::X, t!("Close"), false, 0).clicked();
+                        // A window to act on and leave, not one to keep over the game.
+                        if win == Win::Power {
+                            return;
+                        }
                         let tip = if s.pinned { t!("Unpin: hide this window when the overlay closes") } else { t!("Pin: keep this window over the game") };
                         pin = w::icon_button(ui, t, if s.pinned { icons::PUSH_PIN_SLASH } else { icons::PUSH_PIN }, tip, s.pinned, 0).clicked();
                         if s.pinned {
@@ -1254,17 +1565,25 @@ fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, p: &Persona, actions: 
         open_chat(app, p.steam_id, actions);
     }
     resp.context_menu(|ui| {
-        if ui.button(format!("{}  {}", icons::CHAT, t!("Send a message"))).clicked() {
+        if w::menu_button_row(ui, t, icons::CHAT, t!("Send a message")).clicked() {
             open_chat(app, p.steam_id, actions);
             ui.close();
         }
+        // In the game we're playing, in a lobby or match we can join: join
+        // them from here, like Steam's overlay (the game gets the join).
+        if let (Some(game), Some(args)) = (app.state.playing.filter(|g| p.game_app_id == Some(*g)), p.join_args()) {
+            if w::menu_button_row(ui, t, icons::PLAY, t!("Join game")).on_hover_text(&args).clicked() {
+                app.client.send(Command::JoinRunningGame { app_id: game, friend: p.steam_id, connect: args });
+                ui.close();
+            }
+        }
         for (option, label) in &options {
-            if ui.button(format!("{}  {}", icons::USER_PLUS, label)).clicked() {
+            if w::menu_button_row(ui, t, icons::USER_PLUS, label).clicked() {
                 invite = Some(option.clone());
                 ui.close();
             }
         }
-        if ui.button(format!("{}  {}", icons::USER_CIRCLE, t!("View profile"))).clicked() {
+        if w::menu_button_row(ui, t, icons::USER_CIRCLE, t!("View profile")).clicked() {
             actions.push(Action::Navigate { page: "profile".into(), arg: Some(p.steam_id.to_string()) });
             ui.close();
         }
@@ -1310,5 +1629,63 @@ fn notes_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
         ui.add_space(6.0);
         let size = ui.available_size();
         ui.add_sized(size, egui::TextEdit::multiline(&mut app.overlay.notes).font(w::font(14.0))).with_edit_menu();
+    });
+}
+
+/// How long "Press again to confirm" waits for the second press.
+const CONFIRM: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// What the Power window can do.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Leave {
+    Game,
+    /// The game and SteamInRust.
+    App,
+    Pc(Power),
+}
+
+/// Leaving the game, SteamInRust or the PC, big enough for a controller's
+/// pointer.
+fn power_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
+    // Closed with the overlay, so it never waits there for the next time.
+    if !app.overlay.open {
+        app.overlay.win_mut(Win::Power).open = false;
+        app.overlay.power_asked = None;
+        return;
+    }
+    let mut choices = vec![(Leave::Game, icons::X, t!("Close the game")), (Leave::App, icons::SIGN_OUT, t!("Exit SteamInRust"))];
+    if cfg!(windows) {
+        choices.extend([(Leave::Pc(Power::Sleep), icons::CLOCK, t!("Sleep")), (Leave::Pc(Power::Restart), icons::REFRESH, t!("Restart the PC")), (Leave::Pc(Power::ShutDown), icons::POWER, t!("Shut down the PC"))]);
+    }
+    let size = vec2(300.0, 100.0 + 44.0 * choices.len() as f32);
+    let pos = pos2(ctx.content_rect().right() - size.x - 60.0, STRIP + 16.0);
+    ov_window(app, ctx, t, Win::Power, t!("Power"), pos, size, |app, ui| {
+        ui.label(w::text(t!("Save your game first: all of these close it, except Sleep."), 12.0, t.text_dim));
+        ui.add_space(6.0);
+        let asked = app.overlay.power_asked.filter(|(_, at)| at.elapsed() < CONFIRM).map(|(what, _)| what);
+        for (what, icon, label) in choices {
+            let sure = asked == Some(what);
+            let (label, kind) = if sure { (t!("Press again to confirm"), w::Kind::Primary) } else { (label, w::Kind::Secondary) };
+            if !w::button(ui, t, Some(icon), label, kind, w::Size::Lg).clicked() {
+                continue;
+            }
+            if what != Leave::Pc(Power::Sleep) && !sure {
+                app.overlay.power_asked = Some((what, Instant::now()));
+                continue;
+            }
+            app.overlay.close();
+            if crate::app::demo() {
+                continue;
+            }
+            match what {
+                Leave::Game => {
+                    if let Some(app_id) = app.state.playing {
+                        app.client.send(Command::StopGame { app_id });
+                    }
+                }
+                Leave::App => app.exit_with_game(),
+                Leave::Pc(what) => crate::power::run(what),
+            }
+        }
     });
 }

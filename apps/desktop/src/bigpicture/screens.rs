@@ -225,7 +225,7 @@ fn main_button(a: MainAction) -> (String, &'static str, Kind, Option<f32>) {
 }
 
 /// Recently played games across the account, newest first: (id, name, when).
-fn recent_games(app: &SteamApp) -> Vec<(AppId, String, u64)> {
+pub(super) fn recent_games(app: &SteamApp) -> Vec<(AppId, String, u64)> {
     let mut list: Vec<(AppId, String, u64)> = match app.state.player_games.get(&app.state.steam_id) {
         Some(Ok(list)) if !list.is_empty() => list.iter().filter_map(|g| Some((g.app_id, g.name.clone(), g.last_played?))).collect(),
         _ => app.local.games.iter().filter_map(|g| Some((g.app_id, g.name.clone(), g.last_played?))).collect(),
@@ -510,6 +510,25 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         }
         x = r.right() + 20.0 * s;
     }
+    if installed.is_some() {
+        let choices = f.app.state.apps.as_ref().and_then(|a| a.get(&id)).map(crate::builtin::library::Library::launch_options).unwrap_or_default();
+        if choices.len() > 1 {
+            let current_idx = with_library(f.app, f.actions, |lib, _| lib.launch_index(id)).flatten();
+            let current_label = current_idx
+                .and_then(|idx| choices.iter().find(|(i, _)| *i == idx).map(|(_, l)| l.clone()))
+                .unwrap_or_else(|| t!("Default").to_string());
+            let (r, hit) = button(bp, ui, f, Id::unique(("bp-game-launch-opt", id)), pos2(x, y), 0.0, Some(icons::SLIDERS), &current_label, Kind::Secondary, None);
+            if hit.activated {
+                let next = match current_idx.and_then(|idx| choices.iter().position(|(i, _)| *i == idx)) {
+                    None => Some(choices[0].0),
+                    Some(pos) if pos + 1 < choices.len() => Some(choices[pos + 1].0),
+                    Some(_) => None,
+                };
+                with_library(f.app, f.actions, |lib, _| lib.set_launch_index(id, next));
+            }
+            x = r.right() + 20.0 * s;
+        }
+    }
     if let MainAction::Busy { verifying, .. } = action {
         let (_, hit) = button(bp, ui, f, Id::unique(("bp-game-cancel", id)), pos2(x, y), 0.0, Some(icons::X), t!("Cancel"), Kind::Secondary, None);
         if hit.activated {
@@ -619,7 +638,95 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         }
         y += 80.0 * s;
     }
+    y = game_family(bp, ui, f, y, id);
+    y = game_friends(bp, ui, f, y, id);
     y - top + 40.0 * s
+}
+
+/// Steam Family copies of a game you don't personally own, with owners.
+fn game_family(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, mut y: f32, id: AppId) -> f32 {
+    let s = f.s;
+    let Some(owners) = Library::family_copies(&f.app.state, id) else { return y };
+    let count = owners.len();
+    let title = if count == 1 {
+        t!("1 copy available in your Steam Family").to_string()
+    } else {
+        t!("{n} copies available in your Steam Family", n = count)
+    };
+    y += 10.0 * s;
+    heading(ui, f, &mut y, &title);
+    let tiles = shelf(bp, ui, f, &mut y, &format!("family-{id}"), owners.len(), vec2(420.0 * s, 112.0 * s), |i| Id::unique(("bp-game-family", owners[i].steam_id)));
+    for (i, r, hit) in tiles {
+        let fr = &owners[i];
+        let shown = paint::grow(r, 1.0 + 0.03 * hit.glow);
+        ui.painter().rect_filled(shown, paint::radius(16.0 * s), w::mix(Color32::from_black_alpha(100), Color32::from_white_alpha(26), hit.glow));
+        let color = crate::shell::status_color(&f.t, fr);
+        let av = Rect::from_center_size(pos2(shown.left() + 62.0 * s, shown.center().y), vec2(72.0 * s, 72.0 * s));
+        if !w::paint_cover(ui, av, &art::avatar_full(fr.avatar_hash.as_deref()), paint::radius(36.0 * s)) {
+            ui.painter().circle_filled(av.center(), 36.0 * s, f.t.raised);
+        }
+        ui.painter().circle_stroke(av.center(), 39.0 * s, egui::Stroke::new(3.0 * s, color));
+        let tx = av.right() + 22.0 * s;
+        let tw = shown.right() - tx - 18.0 * s;
+        paint::line(ui.painter(), pos2(tx, shown.center().y - 26.0 * s), Align2::LEFT_TOP, &fr.display_name(), w::font_semibold(24.0 * s), f.t.text, tw);
+        paint::line(ui.painter(), pos2(tx, shown.center().y + 6.0 * s), Align2::LEFT_TOP, t!("Steam Family"), w::font(18.0 * s), f.t.text_dim, tw);
+        if hit.focused {
+            bp.focus.ring_around(shown, 16.0 * s);
+        }
+        if hit.activated {
+            bp.open(Page::Friend(fr.steam_id), f.now);
+        }
+    }
+    y += 34.0 * s;
+    y
+}
+
+/// Friends who play the game, played it, own it or wish for it: a row for
+/// each group, from `y`; A opens a friend's page. Answers where they end.
+fn game_friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, mut y: f32, id: AppId) -> f32 {
+    let s = f.s;
+    if !f.app.demo {
+        with_library(f.app, f.actions, |lib, cx| lib.load_friends_play(cx, id));
+    }
+    for (key, title, friends) in Library::friend_groups(&f.app.state, id) {
+        y += 10.0 * s;
+        heading(ui, f, &mut y, title);
+        let tiles = shelf(bp, ui, f, &mut y, &format!("friends-{key}"), friends.len(), vec2(480.0 * s, 132.0 * s), |i| Id::unique(("bp-game-friend", friends[i].persona.steam_id)));
+        for (i, r, hit) in tiles {
+            let fr = &friends[i].persona;
+            let shown = paint::grow(r, 1.0 + 0.03 * hit.glow);
+            ui.painter().rect_filled(shown, paint::radius(16.0 * s), w::mix(Color32::from_black_alpha(100), Color32::from_white_alpha(26), hit.glow));
+            let color = crate::shell::status_color(&f.t, fr);
+            let av = Rect::from_center_size(pos2(shown.left() + 70.0 * s, shown.center().y), vec2(84.0 * s, 84.0 * s));
+            if !w::paint_cover(ui, av, &art::avatar_full(fr.avatar_hash.as_deref()), paint::radius(42.0 * s)) {
+                ui.painter().circle_filled(av.center(), 42.0 * s, f.t.raised);
+            }
+            ui.painter().circle_stroke(av.center(), 45.0 * s, egui::Stroke::new(3.0 * s, color));
+            // The name over their hours, or over their status without any.
+            let mut lines = Library::friend_times(&friends[i]);
+            let line_color = if lines.is_empty() { color } else { f.t.text_dim };
+            if lines.is_empty() {
+                lines.push(crate::shell::status_text(&f.app.state, fr));
+            }
+            let tx = av.right() + 26.0 * s;
+            let tw = shown.right() - tx - 20.0 * s;
+            let mut ty = shown.center().y - (34.0 + 25.0 * lines.len() as f32) * s / 2.0;
+            paint::line(ui.painter(), pos2(tx, ty), Align2::LEFT_TOP, &fr.display_name(), w::font_semibold(26.0 * s), f.t.text, tw);
+            ty += 34.0 * s;
+            for line in &lines {
+                paint::line(ui.painter(), pos2(tx, ty), Align2::LEFT_TOP, line, w::font(19.0 * s), line_color, tw);
+                ty += 25.0 * s;
+            }
+            if hit.focused {
+                bp.focus.ring_around(shown, 16.0 * s);
+            }
+            if hit.activated {
+                bp.open(Page::Friend(fr.steam_id), f.now);
+            }
+        }
+        y += 34.0 * s;
+    }
+    y
 }
 
 // ---------- Store ----------

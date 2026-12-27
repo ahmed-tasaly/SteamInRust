@@ -257,12 +257,14 @@ impl Library {
         }
         let mut close = false;
         let mut start = false;
-        egui::Modal::new(egui::Id::unique("move-games")).show(ui.ctx(), |ui| {
+        crate::client_look::modal(t, egui::Id::unique("move-games")).show(ui.ctx(), |ui| {
             ui.set_width(t.dense(620.0));
             ui.spacing_mut().item_spacing.y = t.spacing.sm;
             ui.horizontal(|ui| {
-                ui.label(w::text(icons::DRIVES, t.typography.heading_s.size, t.accent));
-                ui.label(w::heading_s(t, t!("Move install folder"), t.text));
+                if !w::client_menus(t) {
+                    ui.label(w::text(icons::DRIVES, t.typography.heading_s.size, t.accent));
+                }
+                crate::client_look::title(ui, t, w::heading_s(t, t!("Move install folder"), t.text));
             });
             if let Some(run) = self.moves.run.clone() {
                 move_progress(ui, t, &run, &mut close);
@@ -396,9 +398,9 @@ impl Library {
         }
         ui.add(egui::Label::new(w::body_s(t, t!("Files are copied and checked first. The originals are only deleted once the copy is confirmed."), t.text_faint)).wrap());
         ui.add_space(t.spacing.sm);
-        ui.horizontal(|ui| {
+        crate::client_look::button_row(ui, t, |ui| {
             let ready = !ticked.is_empty() && dest.is_some() && !short_of_space;
-            if ui.add_enabled_ui(ready, |ui| w::button(ui, t, Some(icons::DRIVES), t!("Move"), w::Kind::Primary, w::Size::Md)).inner.clicked() {
+            if ui.add_enabled_ui(ready, |ui| crate::client_look::action(ui, t, Some(icons::DRIVES), t!("Move"), w::Kind::Primary, w::Size::Md)).inner.clicked() {
                 if let Some(d) = &mut self.moves.dialog {
                     d.ticked = ticked.iter().map(|g| g.app_id).collect();
                 }
@@ -443,12 +445,12 @@ fn move_progress(ui: &mut Ui, t: &Theme, run: &Run, close: &mut bool) {
     ui.add_space(t.spacing.sm);
     let cancelling = run.cancel.load(Ordering::Relaxed);
     let can_cancel = !cancelling && !matches!(phase, Phase::Finishing | Phase::Cleaning);
-    ui.horizontal(|ui| {
+    crate::client_look::button_row(ui, t, |ui| {
         let label = if cancelling { t!("Cancelling…") } else { t!("Cancel") };
-        if ui.add_enabled_ui(can_cancel, |ui| w::button(ui, t, Some(icons::X), label, w::Kind::Secondary, w::Size::Md)).inner.clicked() {
+        if ui.add_enabled_ui(can_cancel, |ui| crate::client_look::action(ui, t, Some(icons::X), label, w::Kind::Secondary, w::Size::Md)).inner.clicked() {
             run.cancel();
         }
-        if w::button(ui, t, None, t!("Hide"), w::Kind::Ghost, w::Size::Md).on_hover_text(t!("The move keeps going in the background.")).clicked() {
+        if crate::client_look::action(ui, t, None, t!("Hide"), w::Kind::Ghost, w::Size::Md).on_hover_text(t!("The move keeps going in the background.")).clicked() {
             *close = true;
         }
     });

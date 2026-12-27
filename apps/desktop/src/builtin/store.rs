@@ -40,6 +40,10 @@ mod offers;
 mod curators;
 #[path = "store_suggest.rs"]
 pub(crate) mod suggest;
+#[path = "store_client.rs"]
+mod like_client;
+#[path = "store_search.rs"]
+mod products;
 #[path = "store_demo.rs"]
 pub mod demo;
 
@@ -61,6 +65,8 @@ enum View {
     Home,
     Section(String),
     Search(String),
+    /// The search page like the official client's, with its address's query.
+    Products(String),
     /// Everything by a developer or publisher: ("developer" | "publisher", name).
     Creator(String, String),
     App(AppId),
@@ -94,10 +100,14 @@ pub struct Store {
     egui: egui::Context,
     api: StoreClient,
     front: Option<Shared<(Vec<Item>, Vec<Section>)>>,
+    /// The front page's artwork while a sale is on (Steam-like layout).
+    sale: Option<Shared<Option<store::SaleArt>>>,
     details: HashMap<AppId, Shared<Details>>,
     browse: HashMap<AppId, Shared<BrowseInfo>>,
     /// People playing each game right now, refreshed every minute.
     players: HashMap<AppId, Players>,
+    /// Recent events & announcements per game (for game pages).
+    events: HashMap<AppId, Shared<Vec<store::events::GameEvent>>>,
     /// Up and down votes of the last 30 days, per game.
     recent: HashMap<AppId, Shared<(u64, u64)>>,
     tags: Option<Shared<HashMap<u32, String>>>,
@@ -176,6 +186,9 @@ pub struct Store {
     offers: offers::Offers,
     /// Curators, and what Steam says you follow and own.
     curators: curators::Curators,
+    /// The search page of the Steam-like layout, and whether that's on.
+    finder: products::Finder,
+    client: bool,
     /// Names of the bundles in the cart.
     cart_bundles: Option<(Vec<u32>, Shared<Vec<(u32, String, String, AppId)>>)>,
 }
@@ -187,6 +200,9 @@ struct Saved {
     never_ask: bool,
     itad_key: String,
     price_log: std::collections::BTreeMap<AppId, Vec<(u64, u64)>>,
+    show_ignored: bool,
+    hide_library: bool,
+    hide_wished: bool,
 }
 
 impl Store {
@@ -196,9 +212,11 @@ impl Store {
             egui,
             api: StoreClient::default(),
             front: None,
+            sale: None,
             details: HashMap::new(),
             browse: HashMap::new(),
             players: HashMap::new(),
+            events: HashMap::new(),
             recent: HashMap::new(),
             tags: None,
             tags_asked: None,
@@ -240,6 +258,8 @@ impl Store {
             wish: Default::default(),
             offers: Default::default(),
             curators: Default::default(),
+            finder: Default::default(),
+            client: false,
             cart_bundles: None,
             search: None,
             view: View::Home,
@@ -368,9 +388,17 @@ impl Store {
         matches!(state, Some(Some(true)))
     }
 
-    /// Follow the wallet's country (prices) and the interface language.
+    /// Follow the account's actual store country (billing/wallet country_code,
+    /// which handles USD-billed LATAM/MENA regions like Argentina and Turkey),
+    /// falling back to currency_country(wallet) and then IP country (#243).
     /// `false` while signed in but Steam hasn't said the country yet.
     fn sync_locale(&mut self, ctx: &Ctx) -> bool {
+        if let Some(Ok(info)) = &ctx.state.economy.purchase_info {
+            let cc = info.country.trim().to_ascii_lowercase();
+            if !cc.is_empty() {
+                return self.sync_locale_to(cc);
+            }
+        }
         let wallet = ctx.state.wallet.map(|w| w.1);
         let Some(country) = model::store_country(wallet, &ctx.state.country) else {
             if ctx.state.steam_id != 0 {
@@ -387,7 +415,9 @@ impl Store {
             self.api = self.api.with_locale(&country, &language);
             self.locale = (country, language);
             self.front = None;
+            self.sale = None;
             self.details.clear();
+            self.events.clear();
             self.browse.clear();
             // Browse results carry prices too: load them again in the new currency.
             self.query = None;
@@ -395,6 +425,7 @@ impl Store {
             self.ratings.lock().unwrap().clear();
             self.offers.clear();
             self.curators.clear();
+            self.finder.clear();
             self.cart_bundles = None;
         }
         true
@@ -454,6 +485,10 @@ impl Store {
 
     /// Search the store for `q` and show the results.
     fn start_search(&mut self, q: String) {
+        if self.client {
+            self.bar_query = q.clone();
+            return self.open_products(&store::search::Search::term(&q));
+        }
         let api = self.api.clone();
         let qq = q.clone();
         let slot = self.fetch(async move { api.search(&qq).await });
@@ -472,6 +507,11 @@ impl Store {
 
     /// Browse everything with one tag (clicked on a game page).
     pub(super) fn open_tag(&mut self, tag: u32) {
+        if self.client {
+            let mut search = store::search::Search::default();
+            search.toggle("tags", &tag.to_string());
+            return self.open_products(&search);
+        }
         self.filters = store::query::Filters { tags: vec![tag], ..Default::default() };
         self.browse_page = 0;
         self.open(View::Browse);
@@ -548,6 +588,15 @@ impl Extension for Store {
 
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
         self.wallet_event(event);
+        if matches!(event, client::Event::LoggedIn { .. }) {
+            ctx.send(client::Command::Economy(client::economy::Request::LoadPurchaseInfo));
+        }
+        if let client::Event::Economy(client::economy::Reply::PurchaseInfo(Ok(info))) = event {
+            let cc = info.country.trim().to_ascii_lowercase();
+            if !cc.is_empty() {
+                self.sync_locale_to(cc);
+            }
+        }
         // Steam's wishlist (after a move, or anything else) replaces the order shown.
         if let client::Event::Wishlist(_) = event {
             self.wish.pending = None;
@@ -576,6 +625,7 @@ impl Extension for Store {
         match arg {
             Some(a) if a.starts_with("section:") => self.open(View::Section(a.trim_start_matches("section:").to_string())),
             Some(a) if a.starts_with("search:") => self.start_search(a.trim_start_matches("search:").to_string()),
+            Some(a) if a.starts_with("products:") => self.open(View::Products(a.trim_start_matches("products:").to_string())),
             Some(a) if a.starts_with("developer:") || a.starts_with("publisher:") => {
                 let (kind, name) = a.split_once(':').unwrap_or_default();
                 self.open_creator(kind, name);
@@ -617,7 +667,8 @@ impl Extension for Store {
         self.in_nav = false;
     }
 
-    fn tick(&mut self, _ctx: &mut Ctx) {
+    fn tick(&mut self, ctx: &mut Ctx) {
+        self.client = ctx.theme.is_client(ui::theme::Area::Store);
         self.frames += 1;
         if self.frames.saturating_sub(self.drawn_frame) > 2 {
             self.trailer = None;
@@ -653,7 +704,11 @@ impl Extension for Store {
             let api = self.api.clone();
             self.front = Some(self.fetch(async move { api.front().await }));
         }
-        let bar = t.layout.page_bar;
+        let client = t.is_client(ui::theme::Area::Store);
+        if client {
+            self.client_bar(ui, &t, ctx);
+        }
+        let bar = t.layout.page_bar || client;
         egui::ScrollArea::vertical().id_salt(("store", view_key(&self.view))).auto_shrink([false, false]).show(ui, |ui| {
             match self.view.clone() {
                 View::App(id) if !self.allowed.contains(&id) && self.details_mature(id) => self.mature_gate(ui, &t, id),
@@ -665,6 +720,8 @@ impl Extension for Store {
                     self.app_page(ui, &t, ctx, id)
                 }
                 View::Discovery(pos) => self.discovery_page(ui, &t, ctx, pos),
+                View::Home if client => self.client_home(ui, &t, ctx),
+                View::Products(q) => self.products_page(ui, &t, ctx, &q),
                 view => {
                     // The design's widths: the home page's 1388, the lists' 1560.
                     let max = if view == View::Home { 1388.0 } else { 1560.0 };
@@ -690,7 +747,7 @@ impl Extension for Store {
                             View::Offer(kind, id) => self.offer_page(ui, &t, ctx, kind, id),
                             View::Curators => self.curators_page(ui, &t, ctx),
                             View::Curator(id) => self.curator_page(ui, &t, ctx, id),
-                            View::App(_) | View::Discovery(_) => {}
+                            View::App(_) | View::Discovery(_) | View::Products(_) => {}
                         }
                         ui.add_space(t.dense(80.0));
                     });
@@ -747,7 +804,7 @@ impl Extension for Store {
     }
 
     fn save(&self) -> Option<String> {
-        serde_json::to_string(&Saved { hidden: self.hidden.iter().copied().collect(), never_ask: self.never_ask, itad_key: self.itad_key.clone(), price_log: self.price_log.clone() }).ok()
+        serde_json::to_string(&Saved { hidden: self.hidden.iter().copied().collect(), never_ask: self.never_ask, itad_key: self.itad_key.clone(), price_log: self.price_log.clone(), show_ignored: self.finder.show_ignored, hide_library: self.finder.hide_library, hide_wished: self.finder.hide_wished }).ok()
     }
 
     fn load(&mut self, data: &str) {
@@ -756,6 +813,7 @@ impl Extension for Store {
             self.never_ask = saved.never_ask;
             self.itad_key = saved.itad_key;
             self.price_log = saved.price_log;
+            (self.finder.show_ignored, self.finder.hide_library, self.finder.hide_wished) = (saved.show_ignored, saved.hide_library, saved.hide_wished);
         } else if let Ok(h) = serde_json::from_str(data) {
             // Older format: just the hidden descriptors.
             self.hidden = h;
@@ -768,6 +826,8 @@ fn view_key(v: &View) -> String {
         View::Home => "home".into(),
         View::Section(s) => format!("s:{s}"),
         View::Search(q) => format!("q:{q}"),
+        // Ticking a filter leaves you where you are.
+        View::Products(q) => format!("p:{}", store::search::Search::from_query(q).term),
         View::Creator(k, n) => format!("c:{k}:{n}"),
         View::App(id) => format!("a:{id}"),
         View::Browse => "browse".into(),
@@ -985,8 +1045,8 @@ pub fn blocks(ui: &mut Ui, t: &Theme, blocks: &[Block], width: f32) {
         let mut job = LayoutJob::default();
         for (i, (text, bold)) in runs.iter().enumerate() {
             let sep = if i > 0 { " " } else { "" };
-            let font = if *bold { w::font_semibold(14.0) } else { w::font(14.0) };
-            job.append(&format!("{sep}{text}"), 0.0, TextFormat { font_id: font, color, line_height: Some(21.0), ..Default::default() });
+            let font = if *bold { w::font_semibold(15.5) } else { w::font(15.5) };
+            job.append(&format!("{sep}{text}"), 0.0, TextFormat { font_id: font, color, line_height: Some(24.0), ..Default::default() });
         }
         job.wrap.max_width = width;
         job
@@ -994,18 +1054,18 @@ pub fn blocks(ui: &mut Ui, t: &Theme, blocks: &[Block], width: f32) {
     for b in blocks {
         match b {
             Block::Heading(s) => {
-                ui.add_space(12.0);
-                ui.label(w::text_bold(s.to_uppercase(), 13.5, t.text));
-                ui.add_space(2.0);
+                ui.add_space(14.0);
+                ui.label(w::text_bold(s.to_uppercase(), 15.0, t.text));
+                ui.add_space(4.0);
             }
             Block::Paragraph(runs) => {
-                ui.add(egui::Label::new(job(runs, t.text_dim)).wrap());
-                ui.add_space(4.0);
+                ui.add(egui::Label::new(job(runs, t.text)).wrap());
+                ui.add_space(6.0);
             }
             Block::Bullet(runs) => {
                 ui.horizontal_top(|ui| {
-                    ui.label(w::text("•", 14.0, t.text_faint));
-                    ui.add(egui::Label::new(job(runs, t.text_dim)).wrap());
+                    ui.label(w::text("•", 15.5, t.text_dim));
+                    ui.add(egui::Label::new(job(runs, t.text)).wrap());
                 });
             }
             Block::Image(url) => {
@@ -1096,6 +1156,7 @@ fn view_arg(view: &View) -> Option<String> {
         View::Home => None,
         View::Section(id) => Some(format!("section:{id}")),
         View::Search(q) => Some(format!("search:{q}")),
+        View::Products(q) => Some(format!("products:{q}")),
         View::Creator(kind, name) => Some(format!("{kind}:{name}")),
         View::App(id) => Some(format!("app:{id}")),
         View::Browse => Some("browse".into()),

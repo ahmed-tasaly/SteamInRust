@@ -23,6 +23,7 @@ pub const BACK: &str = "\u{E138}";
 pub const COPY: &str = "\u{E1CA}";
 pub const CONTROLLER: &str = "\u{E26E}";
 pub const CLOCK: &str = "\u{E19A}";
+pub const SUN_HORIZON: &str = "\u{E5B6}";
 pub const DRIVES: &str = "\u{E2A0}";
 pub const PUZZLE: &str = "\u{E596}";
 pub const PALETTE: &str = "\u{E6C8}";
@@ -142,3 +143,19 @@ pub fn by_name(name: &str) -> &'static str {
         _ => PUZZLE,
     }
 }
+/// Icons of the areas laid out like the official client.
+pub const MEGAPHONE: &str = "\u{E324}";
+pub const RELOAD: &str = "\u{E094}";
+pub const ARROW_UP: &str = "\u{E08E}";
+pub const ARROW_DOWN: &str = "\u{E03E}";
+pub const PLUS_CIRCLE: &str = "\u{E3D6}";
+pub const PLAY_CIRCLE: &str = "\u{E3D2}";
+pub const FILTER_LINES: &str = "\u{E268}";
+pub const CARET_DOUBLE_UP: &str = "\u{E12C}";
+pub const CREDIT_CARD: &str = "\u{E1D2}";
+pub const PENCIL: &str = "\u{E3AE}";
+pub const ID_CARD: &str = "\u{E2C8}";
+pub const WARNING_CIRCLE: &str = "\u{E4E2}";
+pub const WRENCH: &str = "\u{E5D4}";
+pub const PERSON: &str = "\u{ECFE}";
+pub const DRIVE: &str = "\u{E29E}";
