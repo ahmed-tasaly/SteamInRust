@@ -555,9 +555,7 @@ fn attach_menu(ui: &mut Ui, t: &Theme, env: &Env, to: ChatTarget, mem: &mut Chat
     egui::Popup::menu(&plus).width(t.dense(280.0)).show(|ui| {
         if w::menu_item(ui, t, icons::IMAGE, t!("Send a picture…")).clicked() {
             ui.close();
-            if let Some(path) = rfd::FileDialog::new().add_filter(t!("Pictures"), &["png", "jpg", "jpeg", "gif", "webp"]).pick_file() {
-                mem.outgoing = Some(super::media::Outgoing::file(path));
-            }
+            crate::file_dialog::pick_file(ui.ctx(), "chat-attach-picture", Some((&t!("Pictures"), &["png", "jpg", "jpeg", "gif", "webp"])));
         }
         let shot = env.steam_root.and_then(|root| client::chat::newest_screenshot(root, env.state.steam_id));
         ui.add_enabled_ui(shot.is_some(), |ui| {
@@ -604,4 +602,7 @@ fn attach_menu(ui: &mut Ui, t: &Theme, env: &Env, to: ChatTarget, mem: &mut Chat
             });
         });
     });
+    if let Some(path) = crate::file_dialog::take_path("chat-attach-picture") {
+        mem.outgoing = Some(super::media::Outgoing::file(path));
+    }
 }

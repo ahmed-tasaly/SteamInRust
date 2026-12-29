@@ -96,13 +96,13 @@ static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
 
 /// The saved choices (defaults if there are none yet).
 pub fn load() -> Config {
-    let mut cached = CONFIG.lock().unwrap();
+    let mut cached = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
     cached.get_or_insert_with(|| std::fs::read_to_string(config_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()).clone()
 }
 
 pub fn save(cfg: &Config) -> Result<(), String> {
     let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    *CONFIG.lock().unwrap() = Some(cfg.clone());
+    *CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = Some(cfg.clone());
     std::fs::write(config_path(), json).map_err(|e| e.to_string())
 }
 
@@ -140,7 +140,7 @@ pub fn runners() -> Vec<Runner> {
     if !SUPPORTED {
         return Vec::new();
     }
-    let mut found = FOUND.lock().unwrap();
+    let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, list)) = found.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(30)) {
         let _ = at;
         return list.clone();
@@ -160,7 +160,7 @@ pub fn playable_here(app: &OwnedApp) -> bool {
         return app.runs_on_this_os();
     }
     let found = runners();
-    let cfg = CONFIG.lock().unwrap();
+    let cfg = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
     match cfg.as_ref() {
         Some(cfg) => install_blocker(app, cfg, &found).is_none(),
         None => {
@@ -172,7 +172,7 @@ pub fn playable_here(app: &OwnedApp) -> bool {
 
 /// Look again now (after installing CrossOver or Wine).
 pub fn rescan() -> Vec<Runner> {
-    *FOUND.lock().unwrap() = None;
+    *FOUND.lock().unwrap_or_else(|e| e.into_inner()) = None;
     runners()
 }
 

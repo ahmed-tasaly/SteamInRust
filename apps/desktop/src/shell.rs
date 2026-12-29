@@ -1753,13 +1753,11 @@ pub fn report_dialog(app: &mut SteamApp, ctx: &egui::Context) {
                     close = true;
                 }
                 if crate::client_look::action(ui, &t, Some(icons::DOWNLOAD), t!("Save log…"), w::Kind::Secondary, w::Size::Md).clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_file_name("steaminrust-report.md")
-                        .save_file()
-                    {
-                        if std::fs::write(&path, &preview).is_ok() {
-                            toast_saved = Some(t!("Saved report to file").to_string());
-                        }
+                    crate::file_dialog::save_file(ui.ctx(), "shell-save-report", "steaminrust-report.md");
+                }
+                if let Some(path) = crate::file_dialog::take_path("shell-save-report") {
+                    if std::fs::write(&path, &preview).is_ok() {
+                        toast_saved = Some(t!("Saved report to file").to_string());
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

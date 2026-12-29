@@ -500,7 +500,7 @@ pub fn parse_groups_html(html: &str) -> Vec<model::ProfileGroup> {
 
 /// A game's Workshop tag groups, as its Workshop page declares them.
 pub async fn workshop_tags(app: model::AppId, language: &str) -> Result<Vec<model::WorkshopTagCategory>, String> {
-    let body = reqwest::Client::new()
+    let body = crate::http_client()
         .get(format!("{COMMUNITY}/workshop/browse/"))
         .query(&[("appid", app.to_string()), ("l", language.to_string())])
         .send()

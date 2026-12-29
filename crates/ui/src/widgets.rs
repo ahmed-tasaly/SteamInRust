@@ -387,7 +387,7 @@ const MAX_IMAGE_TRACK: usize = 4096;
 static SEEN: std::sync::Mutex<Option<std::collections::HashMap<String, ImageState>>> = std::sync::Mutex::new(None);
 
 fn note_state(url: &str, state: ImageState) {
-    let mut guard = SEEN.lock().unwrap();
+    let mut guard = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(Default::default);
     if map.len() >= MAX_IMAGE_TRACK && !map.contains_key(url) {
         map.clear();
@@ -437,7 +437,7 @@ fn load_sized(ui: &Ui, url: &str, size: Vec2, cover: bool) -> (ImageState, Optio
                 return (ImageState::Missing, None);
             }
             let now = ui.input(|i| i.time);
-            let mut guard = FAILED.lock().unwrap();
+            let mut guard = FAILED.lock().unwrap_or_else(|e| e.into_inner());
             let map = guard.get_or_insert_with(Default::default);
             if map.len() >= MAX_IMAGE_TRACK && !map.contains_key(url) {
                 map.clear();
@@ -481,7 +481,7 @@ pub fn preload(ui: &Ui, rect: Rect, urls: &[&str]) {
 /// Whether an image loaded, is loading, or is missing. For a picture drawn
 /// before, what that draw found (no extra texture at another size).
 pub fn image_state(ui: &Ui, url: &str) -> ImageState {
-    if let Some(state) = SEEN.lock().unwrap().as_ref().and_then(|m| m.get(url).copied()) {
+    if let Some(state) = SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(url).copied()) {
         return state;
     }
     load(ui, url, Vec2::splat(64.0), false).0
@@ -844,6 +844,9 @@ pub fn icon_button(ui: &mut Ui, t: &Theme, icon: &str, tooltip: &str, active: bo
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let look = t.look(c, interact(ui, &resp, active));
     paint_box(ui, t, rect, c, &look, 0.0);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect, t.radius_of(c), Stroke::new(1.5, t.accent), StrokeKind::Outside);
+    }
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, font(size * 0.5), look.icon);
     if badge_count > 0 {
         badge(ui.painter(), t, rect.right_top() + vec2(-7.0, 7.0), badge_count);
@@ -860,6 +863,9 @@ pub fn bar_button(ui: &mut Ui, t: &Theme, icon: &str, tooltip: &str, active: boo
     let (rect, resp) = ui.allocate_exact_size(vec2(icon_size + t.padding_of(c).x * 2.0, h), Sense::click());
     let look = t.look(c, interact(ui, &resp, active));
     paint_box(ui, t, rect, c, &look, 0.0);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect, t.radius_of(c), Stroke::new(1.5, t.accent), StrokeKind::Outside);
+    }
     icon_centered(ui.painter(), rect.center(), icon, icon_size, look.icon);
     if badge_count > 0 {
         badge(ui.painter(), t, pos2(rect.right() - 5.0, rect.top() + 6.0), badge_count);
@@ -876,6 +882,9 @@ pub fn icon_box(ui: &mut Ui, t: &Theme, icon: &str, tooltip: &str, selected: boo
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let look = t.look(c, interact(ui, &resp, selected));
     paint_box(ui, t, rect, c, &look, 0.0);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect, t.radius_of(c), Stroke::new(1.5, t.accent), StrokeKind::Outside);
+    }
     icon_centered(ui.painter(), rect.center(), icon, (size * 0.55).round(), look.icon);
     resp.on_hover_text(tooltip).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -1985,7 +1994,11 @@ pub fn checkbox(ui: &mut Ui, t: &Theme, on: &mut bool, size: f32) -> Response {
         resp.mark_changed();
     }
     let s = interact(ui, &resp, *on);
-    paint_check(ui.painter(), t, rect.shrink(size * 0.08), s);
+    let box_rect = rect.shrink(size * 0.08);
+    paint_check(ui.painter(), t, box_rect, s);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(box_rect, t.radius_of(&t.components.check), Stroke::new(1.5, t.accent), StrokeKind::Outside);
+    }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 

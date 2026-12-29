@@ -206,6 +206,35 @@ impl Library {
             });
         }
         let (state, local) = (ctx.state, ctx.local);
+        let row_h = t.height_of(&t.components.game_row, 33.0);
+        if self.tab != Tab::Collections && !self.recent {
+            let mut items = self.filtered_in(state, local, self.filter);
+            if state.apps.is_none() && items.is_empty() {
+                let width = ui.available_width() - t.spacing.md;
+                for i in 0..10 {
+                    let (r, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
+                    w::skeleton(ui, t, Rect::from_min_size(r.min + vec2(13.0, 6.0), Vec2::splat(21.0)), t.corner_small());
+                    w::skeleton(ui, t, Rect::from_min_size(r.min + vec2(44.0, 10.0), vec2(80.0 + (i * 37 % 90) as f32, 12.0)), t.corner_small());
+                }
+            } else {
+                if self.sort != Sort::Name {
+                    items.sort_by_cached_key(|e| e.name.to_lowercase());
+                    self.installed_first(&mut items);
+                }
+                egui::ScrollArea::vertical().id_salt("lib-side").auto_shrink([false, false]).show_rows(ui, row_h, items.len(), |ui, range| {
+                    ui.spacing_mut().item_spacing.y = t.spacing.xs + 1.0;
+                    let width = ui.available_width() - t.spacing.md;
+                    for e in &items[range] {
+                        self.side_row(ui, t, ctx, e, width);
+                    }
+                });
+            }
+            if !self.hidden.is_empty() {
+                ui.add_space(t.spacing.sm);
+                w::check(ui, t, &mut self.show_hidden, w::body_s(t, t!("Show hidden games"), t.text_faint));
+            }
+            return;
+        }
         egui::ScrollArea::vertical().id_salt("lib-side").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = t.spacing.xs + 1.0;
             let width = ui.available_width() - t.spacing.md;
@@ -215,32 +244,22 @@ impl Library {
                 let mut items = self.filtered_in(state, local, self.filter);
                 if state.apps.is_none() && items.is_empty() {
                     for i in 0..10 {
-                        let (r, _) = ui.allocate_exact_size(vec2(width, t.height_of(&t.components.game_row, 33.0)), Sense::hover());
+                        let (r, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
                         w::skeleton(ui, t, Rect::from_min_size(r.min + vec2(13.0, 6.0), Vec2::splat(21.0)), t.corner_small());
                         w::skeleton(ui, t, Rect::from_min_size(r.min + vec2(44.0, 10.0), vec2(80.0 + (i * 37 % 90) as f32, 12.0)), t.corner_small());
                     }
                 }
-                if self.recent {
-                    // Grouped by the month last played, newest first (Figma `727:40268`).
-                    items.sort_by_cached_key(|e| std::cmp::Reverse(self.last_played(e)));
-                    let mut month = None;
-                    for e in &items {
-                        let m = self.last_played(e).map(month_of);
-                        if m != month || (month.is_none() && e.app_id == items[0].app_id) {
-                            month = m;
-                            ui.add_space(t.spacing.xs);
-                            ui.label(w::body_l(t, m.map(month_label).unwrap_or_else(|| t!("Not played yet").to_string()), t.text_dim));
-                        }
-                        self.side_row(ui, t, ctx, e, width);
+                // Grouped by the month last played, newest first (Figma `727:40268`).
+                items.sort_by_cached_key(|e| std::cmp::Reverse(self.last_played(e)));
+                let mut month = None;
+                for e in &items {
+                    let m = self.last_played(e).map(month_of);
+                    if m != month || (month.is_none() && e.app_id == items[0].app_id) {
+                        month = m;
+                        ui.add_space(t.spacing.xs);
+                        ui.label(w::body_l(t, m.map(month_label).unwrap_or_else(|| t!("Not played yet").to_string()), t.text_dim));
                     }
-                } else {
-                    if self.sort != Sort::Name {
-                        items.sort_by_cached_key(|e| e.name.to_lowercase());
-                        self.installed_first(&mut items);
-                    }
-                    for e in &items {
-                        self.side_row(ui, t, ctx, e, width);
-                    }
+                    self.side_row(ui, t, ctx, e, width);
                 }
             }
             ui.add_space(t.spacing.md);
@@ -528,13 +547,20 @@ impl Library {
         let avail = ui.available_width();
         let cols = (((avail + min_gap) / (size.x + min_gap)).floor() as usize).max(1);
         let gap = if cols > 1 { ((avail - cols as f32 * size.x) / (cols - 1) as f32).clamp(min_gap, size.x * 0.4) } else { min_gap };
+        // Measure card total height once using the cached card layout size plus spacing.
+        let card_h = size.y + t.spacing.xs + t.typography.body_m.size * 1.35 + t.spacing.xs;
         for row in items.chunks(cols) {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for e in row {
-                    self.card(ui, t, ctx, e, size.x);
-                }
-            });
+            let row_rect = egui::Rect::from_min_size(ui.cursor().min, vec2(avail, card_h));
+            if ui.is_rect_visible(row_rect) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for e in row {
+                        self.card(ui, t, ctx, e, size.x);
+                    }
+                });
+            } else {
+                ui.allocate_exact_size(vec2(avail, card_h), Sense::hover());
+            }
             ui.add_space(gap - ui.spacing().item_spacing.y);
         }
     }

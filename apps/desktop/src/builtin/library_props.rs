@@ -1156,22 +1156,27 @@ impl Library {
                 });
             });
             ui.add_space(t.spacing.md);
-            let field = |ui: &mut Ui, label: &str, value: &mut String, hint: &str, folder: bool| {
+            let field = |ui: &mut Ui, label: &str, value: &mut String, hint: &str, folder: bool, key: &'static str| {
                 ui.label(w::body_s(t, label, t.text_dim));
                 ui.horizontal(|ui| {
                     let bw = button_w(ui, t, t!("Browse…")) + t.spacing.md;
                     ui.add(egui::TextEdit::singleline(value).hint_text(hint).desired_width((ui.available_width() - bw).max(120.0)).margin(vec2(10.0, 8.0))).with_edit_menu();
                     if w::button(ui, t, Some(icons::FOLDER), t!("Browse…"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                        let picked = if folder { rfd::FileDialog::new().pick_folder() } else { rfd::FileDialog::new().pick_file() };
-                        if let Some(p) = picked {
-                            *value = p.display().to_string();
+                        if folder {
+                            crate::file_dialog::pick_folder(ui.ctx(), key);
+                        } else {
+                            crate::file_dialog::pick_file(ui.ctx(), key, None);
                         }
+                    }
+                    if let Some(p) = crate::file_dialog::take_path(key) {
+                        *value = p.display().to_string();
                     }
                 });
                 ui.add_space(t.spacing.sm);
             };
-            field(ui, t!("Target"), &mut g.exe, t!("Path to the game's .exe"), false);
-            field(ui, t!("Start in"), &mut g.start_dir, t!("The program's own folder"), true);
+            let exe_hint = if cfg!(windows) { t!("Path to the game's .exe") } else { t!("Path to the game's executable") };
+            field(ui, t!("Target"), &mut g.exe, exe_hint, false, "props-shortcut-exe");
+            field(ui, t!("Start in"), &mut g.start_dir, t!("The program's own folder"), true, "props-shortcut-dir");
             ui.label(w::body_s(t, t!("Launch options"), t.text_dim));
             ui.add(egui::TextEdit::singleline(&mut g.args).hint_text("-novid -fullscreen").desired_width(f32::INFINITY).margin(vec2(10.0, 8.0))).with_edit_menu();
             ui.add_space(t.spacing.lg);
@@ -1209,13 +1214,17 @@ fn art_info(kind: ArtKind) -> (&'static str, &'static str, egui::Vec2) {
     }
 }
 
-/// Pick a picture file and use it.
+/// Pick a picture file and use it (runs off the UI thread).
 pub(super) fn pick_art(ctx: &egui::Context, app: AppId, kind: ArtKind) {
-    let Some(src) = rfd::FileDialog::new().add_filter(t!("Pictures"), &["png", "jpg", "jpeg", "webp", "ico"]).pick_file() else { return };
-    if let Err(e) = shortcuts::set_art(app, kind, &src) {
-        tracing::warn!("custom art for {app}: {e}");
-    }
-    ctx.request_repaint();
+    let ctx = ctx.clone();
+    let label = t!("Pictures").to_string();
+    std::thread::spawn(move || {
+        let Some(src) = rfd::FileDialog::new().add_filter(&label, &["png", "jpg", "jpeg", "webp", "ico"]).pick_file() else { return };
+        if let Err(e) = shortcuts::set_art(app, kind, &src) {
+            tracing::warn!("custom art for {app}: {e}");
+        }
+        ctx.request_repaint();
+    });
 }
 
 /// Where the logo sits: Steam's five spots and its size.

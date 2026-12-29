@@ -1315,17 +1315,19 @@ pub fn show_sheet(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect)
                 close = true;
             }
             Do::Browse => {
-                if let Some(path) = rfd::FileDialog::new().add_filter(t!("Pictures"), &["png", "jpg", "jpeg", "gif", "webp"]).pick_file() {
-                    let cur = sh.kind.clone();
-                    sh.back.push(cur);
-                    sh.show(SheetKind::Confirm(Outgoing::Picture(path)));
-                }
+                crate::file_dialog::pick_file(ui.ctx(), "bp-chat-picture", Some((&t!("Pictures"), &["png", "jpg", "jpeg", "gif", "webp"])));
             }
             Do::Tab(which) => {
                 sh.tab = which;
                 sh.scroll = Scroller::default();
             }
         }
+    }
+    if let Some(path) = crate::file_dialog::take_path("bp-chat-picture") {
+        let cur = sh.kind.clone();
+        sh.back.push(cur);
+        sh.show(SheetKind::Confirm(Outgoing::Picture(path)));
+        close = false;
     }
     if back_to_input {
         bp.focus.current = Some(input_id());

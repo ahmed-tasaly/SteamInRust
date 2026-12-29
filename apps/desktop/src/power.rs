@@ -49,5 +49,19 @@ pub fn run(what: Power) {
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
+pub fn run(what: Power) {
+    let action = match what {
+        Power::Sleep => "suspend",
+        Power::Restart => "reboot",
+        Power::ShutDown => "poweroff",
+    };
+    std::thread::spawn(move || {
+        if let Err(e) = std::process::Command::new("systemctl").arg(action).status() {
+            tracing::warn!("couldn't run Linux power action ({action}): {e}");
+        }
+    });
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn run(_: Power) {}

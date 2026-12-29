@@ -105,7 +105,7 @@ impl Gate {
 
     async fn acquire(self: &Arc<Self>) -> Slot {
         let rx = {
-            let mut s = self.state.lock().unwrap();
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if s.0 > 0 {
                 s.0 -= 1;
                 return Slot(self.clone());
@@ -121,7 +121,7 @@ impl Gate {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut s = self.0.state.lock().unwrap();
+        let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         // Hand the slot to the newest waiter still there.
         while let Some(tx) = s.1.pop() {
             if tx.send(()).is_ok() {
@@ -139,7 +139,7 @@ impl Drop for Slot {
 pub fn trim_decoded(ctx: &egui::Context) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     {
-        let mut last = LAST.lock().unwrap();
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         if last.is_some_and(|l| l.elapsed() < Duration::from_secs(5)) {
             return;
         }
@@ -217,7 +217,7 @@ impl BytesLoader for ImageCache {
         let now_pass = self.pass.load(Ordering::Relaxed);
         let now = Instant::now();
         let found = {
-            let mut entries = self.entries.lock().unwrap();
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             match entries.get_mut(uri) {
                 Some(Entry::Pending { pass: p, asked, .. }) => {
                     *p = now_pass;
@@ -236,7 +236,7 @@ impl BytesLoader for ImageCache {
             _ => {}
         }
         let my_gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
-        self.entries.lock().unwrap().insert(uri.to_string(), Entry::Pending { token: my_gen, pass: now_pass, asked: now });
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).insert(uri.to_string(), Entry::Pending { token: my_gen, pass: now_pass, asked: now });
         let (uri, ctx) = (uri.to_string(), ctx.clone());
         let path = self.dir.join(Self::key(&uri));
         let (http, slots, entries, pass) = (self.http.clone(), self.slots.clone(), self.entries.clone(), self.pass.clone());
@@ -353,14 +353,6 @@ impl BytesLoader for ImageCache {
                     let meta = Meta { mime: header(reqwest::header::CONTENT_TYPE), etag: header(reqwest::header::ETAG), last_modified: header(reqwest::header::LAST_MODIFIED) };
                     match read_image_bytes(resp).await {
                         Ok(bytes) => {
-<<<<<<< HEAD
-                            let tmp = path.with_extension("part");
-                            if std::fs::write(&tmp, &bytes).is_ok() {
-                                let _ = std::fs::rename(&tmp, &path);
-                                let _ = std::fs::write(path.with_extension("json"), serde_json::to_string(&meta).unwrap_or_default());
-                            }
-                            done(Entry::Ready(Bytes::from(bytes), meta.mime, Instant::now()), is_revalidation);
-=======
                             let write_path = path.clone();
                             let write_bytes = bytes.clone();
                             let write_meta = serde_json::to_string(&meta).unwrap_or_default();
@@ -372,8 +364,7 @@ impl BytesLoader for ImageCache {
                                 }
                             })
                             .await;
-                            done(Entry::Ready(Bytes::from(bytes), meta.mime, std::time::Instant::now()));
->>>>>>> 1d97172 (feat: add Linux support, security hardening, performance and UI polish)
+                            done(Entry::Ready(Bytes::from(bytes), meta.mime, Instant::now()), is_revalidation);
                         }
                         Err(e) if saved.is_none() => done(failed(e), false),
                         Err(_) => {}
@@ -392,25 +383,25 @@ impl BytesLoader for ImageCache {
     }
 
     fn forget(&self, uri: &str) {
-        self.entries.lock().unwrap().remove(uri);
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).remove(uri);
     }
 
     fn forget_all(&self) {
-        self.entries.lock().unwrap().clear();
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     fn end_pass(&self, _pass: u64) {
         self.pass.fetch_add(1, Ordering::Relaxed);
-        let mut swept = self.swept.lock().unwrap();
+        let mut swept = self.swept.lock().unwrap_or_else(|e| e.into_inner());
         if swept.elapsed() < Duration::from_secs(5) {
             return;
         }
         *swept = Instant::now();
-        drop_unclaimed(&mut self.entries.lock().unwrap(), UNCLAIMED_FOR);
+        drop_unclaimed(&mut self.entries.lock().unwrap_or_else(|e| e.into_inner()), UNCLAIMED_FOR);
     }
 
     fn byte_size(&self) -> usize {
-        self.entries.lock().unwrap().values().map(|e| if let Entry::Ready(b, ..) = e { b.len() } else { 0 }).sum()
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).values().map(|e| if let Entry::Ready(b, ..) = e { b.len() } else { 0 }).sum()
     }
 }
 

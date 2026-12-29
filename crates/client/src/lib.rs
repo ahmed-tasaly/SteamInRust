@@ -64,6 +64,19 @@ pub mod economy;
 pub mod screenshots;
 pub mod store_user;
 
+/// Shared HTTP client for Steam API/community calls with connection pooling
+/// and bounded connect/request timeouts.
+pub(crate) fn http_client() -> &'static reqwest::Client {
+    static HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    HTTP.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .unwrap_or_default()
+    })
+}
+
 pub use auth::Guard;
 pub use launch::{LaunchArgs, LaunchMode, STEAM_DRM, mode as launch_mode, mode_cached as launch_mode_cached, mode_peek as launch_mode_peek, safe_connect_args, set_close_steam};
 pub use state::State;

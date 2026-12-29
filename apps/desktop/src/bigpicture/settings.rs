@@ -393,10 +393,7 @@ fn saver_rows(f: &Frame) -> Vec<Row> {
             p.bigpicture_saver_logo = next_in(&screensaver::LOGOS, p.bigpicture_saver_logo);
         })));
         out.push(Row::Button { icon: icons::IMAGE, label: t!("Use your own pictures as the logo…").to_string(), danger: false, checked: false, act: act(|bp, f, _| {
-            if let Some(mut files) = rfd::FileDialog::new().add_filter(t!("Pictures"), &["png", "jpg", "jpeg", "webp"]).pick_files().filter(|files| !files.is_empty()) {
-                files.truncate(screensaver::PICTURES);
-                (f.app.prefs.bigpicture_saver_pictures, f.app.prefs.bigpicture_saver_own) = (files, true);
-            }
+            crate::file_dialog::pick_files(&f.app.egui, "bp-saver-pictures", Some((&t!("Pictures"), &["png", "jpg", "jpeg", "webp"])));
             // The time spent choosing wasn't time away.
             bp.saver = Default::default();
         }) });
@@ -412,6 +409,10 @@ fn nav_id(i: usize) -> Id {
 
 /// The settings page: sections on the left, their rows on the right.
 pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
+    if let Some(mut files) = crate::file_dialog::take_paths("bp-saver-pictures") {
+        files.truncate(screensaver::PICTURES);
+        (f.app.prefs.bigpicture_saver_pictures, f.app.prefs.bigpicture_saver_own) = (files, true);
+    }
     let s = f.s;
     let left = f.view.left() + f.pad;
     let top = f.view.top() + 12.0 * s;
