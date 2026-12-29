@@ -262,12 +262,19 @@ impl BytesLoader for ImageCache {
             let failed = |err: String| Entry::Failed(err, Instant::now());
             // 1. A saved copy shows right away (even if it's old, or offline).
             // One that isn't a picture (cut short, or an error page) is fetched again.
-            let saved = std::fs::read(&path).ok().filter(|b| looks_like_picture(b));
-            let meta = read_meta(&path);
+            let read_path = path.clone();
+            let (saved, meta, is_fresh) = tokio::task::spawn_blocking(move || {
+                let saved = std::fs::read(&read_path).ok().filter(|b| looks_like_picture(b));
+                let meta = read_meta(&read_path);
+                let fresh = age(&read_path).is_some_and(|a| a < FRESH_FOR);
+                (saved, meta, fresh)
+            })
+            .await
+            .unwrap_or((None, Meta::default(), false));
             let is_revalidation = saved.is_some();
             if let Some(bytes) = &saved {
                 done(Entry::Ready(Bytes::from(bytes.clone()), meta.mime.clone(), Instant::now()), false);
-                if age(&path).is_some_and(|a| a < FRESH_FOR) {
+                if is_fresh {
                     // Touch-free: fresh enough, nothing else to do.
                     return;
                 }
@@ -330,9 +337,13 @@ impl BytesLoader for ImageCache {
             match sent {
                 Ok(resp) if resp.status() == reqwest::StatusCode::NOT_MODIFIED => {
                     // Still current: mark it fresh again.
-                    if let Ok(f) = std::fs::File::options().append(true).open(&path) {
-                        let _ = f.set_modified(SystemTime::now());
-                    }
+                    let touch_path = path.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Ok(f) = std::fs::File::options().append(true).open(&touch_path) {
+                            let _ = f.set_modified(SystemTime::now());
+                        }
+                    })
+                    .await;
                 }
                 Ok(resp) if resp.status().is_success() => {
                     if cancel_if_stale(&entries, &uri, my_gen, is_revalidation, pass.load(Ordering::Relaxed)) {
@@ -342,12 +353,27 @@ impl BytesLoader for ImageCache {
                     let meta = Meta { mime: header(reqwest::header::CONTENT_TYPE), etag: header(reqwest::header::ETAG), last_modified: header(reqwest::header::LAST_MODIFIED) };
                     match read_image_bytes(resp).await {
                         Ok(bytes) => {
+<<<<<<< HEAD
                             let tmp = path.with_extension("part");
                             if std::fs::write(&tmp, &bytes).is_ok() {
                                 let _ = std::fs::rename(&tmp, &path);
                                 let _ = std::fs::write(path.with_extension("json"), serde_json::to_string(&meta).unwrap_or_default());
                             }
                             done(Entry::Ready(Bytes::from(bytes), meta.mime, Instant::now()), is_revalidation);
+=======
+                            let write_path = path.clone();
+                            let write_bytes = bytes.clone();
+                            let write_meta = serde_json::to_string(&meta).unwrap_or_default();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let tmp = write_path.with_extension("part");
+                                if std::fs::write(&tmp, &write_bytes).is_ok() {
+                                    let _ = std::fs::rename(&tmp, &write_path);
+                                    let _ = std::fs::write(write_path.with_extension("json"), write_meta);
+                                }
+                            })
+                            .await;
+                            done(Entry::Ready(Bytes::from(bytes), meta.mime, std::time::Instant::now()));
+>>>>>>> 1d97172 (feat: add Linux support, security hardening, performance and UI polish)
                         }
                         Err(e) if saved.is_none() => done(failed(e), false),
                         Err(_) => {}

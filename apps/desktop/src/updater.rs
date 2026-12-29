@@ -120,9 +120,16 @@ fn install_dir() -> Option<PathBuf> {
 
 /// Installed with the setup (it leaves `uninstall.exe` next to the app).
 /// Copies run from a build folder or a portable zip aren't replaced.
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 pub fn is_installed() -> bool {
     install_dir().is_some_and(|d| d.join("uninstall.exe").exists())
+}
+
+/// Linux: self-update is handled by the package manager / AppImage unless
+/// explicitly supported later.
+#[cfg(target_os = "linux")]
+pub fn is_installed() -> bool {
+    false
 }
 
 /// macOS: running from an app bundle in a folder we may write to (so the
@@ -206,7 +213,7 @@ fn run_setup(dmg: &std::path::Path, expected_sha256: &str) -> bool {
     std::process::Command::new("/bin/sh").arg("-c").arg(MAC_UPDATE).arg("sh").arg(std::process::id().to_string()).arg(dmg).arg(&app).spawn().is_ok()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 fn run_setup(setup: &std::path::Path, expected_sha256: &str) -> bool {
     let Some(dir) = install_dir() else { return false };
     if !verify_staged_setup_in(&update_dir(), setup, expected_sha256) {
@@ -214,6 +221,11 @@ fn run_setup(setup: &std::path::Path, expected_sha256: &str) -> bool {
         return false;
     }
     std::process::Command::new(setup).args(["--update", "--dir"]).arg(&dir).spawn().is_ok()
+}
+
+#[cfg(target_os = "linux")]
+fn run_setup(_setup: &std::path::Path, _expected_sha256: &str) -> bool {
+    false
 }
 
 /// Called every frame: schedules checks and shows the update window.

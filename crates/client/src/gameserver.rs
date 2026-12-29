@@ -26,7 +26,14 @@ const EMSG_P2P_CONNECTION_FAIL: u32 = 5435;
 /// k_EResultNoConnection.
 const NO_CONNECTION: i32 = 3;
 const PROTOCOL_VERSION: u32 = 65580;
-const OS_TYPE_WIN11: u32 = 20;
+#[cfg(windows)]
+const CLIENT_OS_TYPE: u32 = 20;
+#[cfg(target_os = "macos")]
+const CLIENT_OS_TYPE: u32 = (-102_i32) as u32;
+#[cfg(target_os = "linux")]
+const CLIENT_OS_TYPE: u32 = (-203_i32) as u32;
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+const CLIENT_OS_TYPE: u32 = 0;
 /// What Steam's own game servers report as the server-browser revision.
 const LISTING_REVISION: u32 = 17;
 /// How often the listing is refreshed while nothing changes.
@@ -43,7 +50,7 @@ fn logon_steam_id(token: &str) -> u64 {
 fn logon_message(app_id: AppId, token: &str) -> (u32, CMsgClientLogon) {
     let msg = CMsgClientLogon {
         protocol_version: Some(PROTOCOL_VERSION),
-        client_os_type: Some(OS_TYPE_WIN11),
+        client_os_type: Some(CLIENT_OS_TYPE),
         game_server_app_id: Some(app_id as i32),
         game_server_token: (!token.is_empty()).then(|| token.to_string()),
         ..Default::default()

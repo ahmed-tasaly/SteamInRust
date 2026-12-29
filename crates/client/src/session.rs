@@ -10,7 +10,14 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 const PROTOCOL_VERSION: u32 = 65580;
-const OS_TYPE_WIN11: u32 = 20;
+#[cfg(windows)]
+const CLIENT_OS_TYPE: u32 = 20;
+#[cfg(target_os = "macos")]
+const CLIENT_OS_TYPE: u32 = (-102_i32) as u32;
+#[cfg(target_os = "linux")]
+const CLIENT_OS_TYPE: u32 = (-203_i32) as u32;
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+const CLIENT_OS_TYPE: u32 = 0;
 /// Status | PlayerName | QueryPort | SourceID | Presence | LastSeen |
 /// GameExtraInfo | GameDataBlob | RichPresence: the game details (server,
 /// lobby, query port) games use to find a friend's session, like Steam asks.
@@ -257,7 +264,7 @@ async fn logon_as(conn: &Connection, events: &mut net::connection::Events, accou
         emsg::CLIENT_LOGON,
         &CMsgClientLogon {
             protocol_version: Some(PROTOCOL_VERSION),
-            client_os_type: Some(OS_TYPE_WIN11),
+            client_os_type: Some(CLIENT_OS_TYPE),
             client_language: Some("english".into()),
             should_remember_password: Some(true),
             account_name: Some(account.account_name.clone()),
@@ -1932,7 +1939,7 @@ fn games_played(conn: &Connection, apps: &[AppId]) -> Result<(), Error> {
                     ..Default::default()
                 })
                 .collect(),
-            client_os_type: Some(OS_TYPE_WIN11),
+            client_os_type: Some(CLIENT_OS_TYPE),
             ..Default::default()
         },
     )?;

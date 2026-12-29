@@ -648,13 +648,17 @@ fn command(app: &OwnedApp, install_dir: &Path, extra_args: &str, connect: &[Stri
     let opt = pick_launch_option(app, install_dir, launch_index, model::THIS_OS)
         .ok_or_else(|| format!("{} has no launch option for this OS", app.name))?;
 
-    let target = install_dir.join(normalize(&opt.executable));
+    let rel_exe = depot::install::validate_rel_path(&opt.executable)
+        .map_err(|e| format!("unsafe launch executable for {}: {e}", app.name))?;
+    let target = install_dir.join(rel_exe);
     let exe = program(&target);
     let cwd = if opt.working_dir.is_empty() {
         // A bundle runs from the folder it's in, like Steam does on macOS.
         if exe != target { target.parent() } else { exe.parent() }.unwrap_or(install_dir).to_path_buf()
     } else {
-        install_dir.join(normalize(&opt.working_dir))
+        let rel_cwd = depot::install::validate_rel_path(&opt.working_dir)
+            .map_err(|e| format!("unsafe working_dir for {}: {e}", app.name))?;
+        install_dir.join(rel_cwd)
     };
     tracing::info!("launching {} ({})", app.name, exe.display());
 

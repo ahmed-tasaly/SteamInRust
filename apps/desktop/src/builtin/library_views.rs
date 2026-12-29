@@ -39,19 +39,25 @@ impl Library {
     fn bar_inner(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         let full = ui.max_rect();
         let gap = t.spacing.sm - 1.0;
-        // The right end first, when there's room, so the rest gets what's left.
-        let mut right = full.right();
+        // The right end first, so the rest gets what's left (compact icons below 1500px).
+        let mut r = ui.new_child(UiBuilder::new().max_rect(full).layout(Layout::right_to_left(Align::Center)));
+        r.spacing_mut().item_spacing.x = gap;
         if full.width() >= 1500.0 {
-            let mut r = ui.new_child(UiBuilder::new().max_rect(full).layout(Layout::right_to_left(Align::Center)));
-            r.spacing_mut().item_spacing.x = gap;
             if w::sub_tab(&mut r, t, t!("Add a non-Steam Game"), false).clicked() {
                 self.adding = Some(super::CustomGame::default());
             }
             if w::sub_tab(&mut r, t, t!("Activate a Product"), false).clicked() {
                 ctx.navigate("activate", None);
             }
-            right = r.min_rect().left() - t.spacing.xl;
+        } else {
+            if w::icon_box(&mut r, t, icons::PLUS, &t!("Add a non-Steam Game"), false).clicked() {
+                self.adding = Some(super::CustomGame::default());
+            }
+            if w::icon_box(&mut r, t, icons::KEY, &t!("Activate a Product"), false).clicked() {
+                ctx.navigate("activate", None);
+            }
         }
+        let right = r.min_rect().left() - t.spacing.xl;
         let mut ui = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(full.min, pos2(right.max(full.left() + 100.0), full.bottom()))).layout(Layout::left_to_right(Align::Center)));
         let ui = &mut ui;
         ui.spacing_mut().item_spacing.x = gap;

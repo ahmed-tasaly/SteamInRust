@@ -838,16 +838,25 @@ impl Extension for Store {
     }
 
     fn save(&self) -> Option<String> {
-        serde_json::to_string(&Saved { hidden: self.hidden.iter().copied().collect(), never_ask: self.never_ask, itad_key: self.itad_key.clone(), price_log: self.price_log.clone(), show_ignored: self.finder.show_ignored, hide_library: self.finder.hide_library, hide_wished: self.finder.hide_wished }).ok()
+        let key_opt = (!self.itad_key.is_empty()).then_some(self.itad_key.as_str());
+        let saved_to_keyring = client::store::save_app_secret("itad-key", key_opt);
+        let fallback_key = if saved_to_keyring { String::new() } else { self.itad_key.clone() };
+        serde_json::to_string(&Saved { hidden: self.hidden.iter().copied().collect(), never_ask: self.never_ask, itad_key: fallback_key, price_log: self.price_log.clone(), show_ignored: self.finder.show_ignored, hide_library: self.finder.hide_library, hide_wished: self.finder.hide_wished }).ok()
     }
 
     fn load(&mut self, data: &str) {
         if let Ok(saved) = serde_json::from_str::<Saved>(data) {
             self.hidden = saved.hidden.into_iter().collect();
             self.never_ask = saved.never_ask;
-            self.itad_key = saved.itad_key;
             self.price_log = saved.price_log;
             (self.finder.show_ignored, self.finder.hide_library, self.finder.hide_wished) = (saved.show_ignored, saved.hide_library, saved.hide_wished);
+            if let Some(k) = client::store::load_app_secret("itad-key").filter(|k| !k.is_empty()) {
+                self.itad_key = k;
+            } else if !saved.itad_key.is_empty() {
+                // Migrate legacy plaintext key into OS keyring.
+                let _ = client::store::save_app_secret("itad-key", Some(&saved.itad_key));
+                self.itad_key = saved.itad_key;
+            }
         } else if let Ok(h) = serde_json::from_str(data) {
             // Older format: just the hidden descriptors.
             self.hidden = h;

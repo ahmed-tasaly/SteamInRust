@@ -74,9 +74,11 @@ fn tray_picture(logo: ui::brand::Logo) -> Option<tray_icon::Icon> {
 impl Tray {
     pub fn new(ctx: &egui::Context, logo: ui::brand::Logo) -> Self {
         let (tx, rx) = mpsc::channel();
-        let icon = TrayIconBuilder::new()
-            .with_tooltip("SteamInRust")
-            .with_icon(tray_picture(logo).expect("valid icon"))
+        let mut builder = TrayIconBuilder::new().with_tooltip("SteamInRust");
+        if let Some(pic) = tray_picture(logo) {
+            builder = builder.with_icon(pic);
+        }
+        let icon = builder
             .build()
             .map_err(|e| tracing::warn!("tray icon unavailable: {e}"))
             .ok();
@@ -141,8 +143,10 @@ impl Tray {
 /// Keep the menu window alive (hidden when closed) and feed it fresh data.
 pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
     let open = app.tray.menu.lock().unwrap().open;
-    let recent = if open && app.state.phase == client::state::Phase::LoggedIn { crate::bigpicture::screens::with_library(app, &mut Vec::new(), |lib, cx| lib.recent_installed(cx, RECENT)) } else { None };
-    app.tray.menu.lock().unwrap().data = MenuData { recent: recent.unwrap_or_default(), ..snapshot(app) };
+    if open {
+        let recent = if app.state.phase == client::state::Phase::LoggedIn { crate::bigpicture::screens::with_library(app, &mut Vec::new(), |lib, cx| lib.recent_installed(cx, RECENT)) } else { None };
+        app.tray.menu.lock().unwrap().data = MenuData { recent: recent.unwrap_or_default(), ..snapshot(app) };
+    }
     // Created hidden right away, so even the first right-click is instant.
     app.tray.created = true;
     let (pos, size) = {

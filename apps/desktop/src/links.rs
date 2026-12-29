@@ -565,7 +565,7 @@ mod mac {
 
 /// Put a shortcut to a game on the desktop (an internet shortcut to
 /// `steam://rungameid/<id>`, with the game's own icon).
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 pub fn desktop_shortcut(app_id: u32, name: &str, icon: Option<PathBuf>) -> Result<PathBuf, String> {
     let desktop = directories::UserDirs::new().and_then(|d| d.desktop_dir().map(|p| p.to_path_buf())).ok_or("No desktop folder found")?;
     let path = desktop.join(format!("{}.url", safe_name(name)));
@@ -574,6 +574,24 @@ pub fn desktop_shortcut(app_id: u32, name: &str, icon: Option<PathBuf>) -> Resul
         text.push_str(&format!("IconFile={}\r\nIconIndex=0\r\n", icon.display()));
     }
     std::fs::write(&path, text).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+/// Linux: put an XDG `.desktop` entry on the user's desktop.
+#[cfg(target_os = "linux")]
+pub fn desktop_shortcut(app_id: u32, name: &str, icon: Option<PathBuf>) -> Result<PathBuf, String> {
+    let desktop = directories::UserDirs::new().and_then(|d| d.desktop_dir().map(|p| p.to_path_buf())).ok_or("No desktop folder found")?;
+    let path = desktop.join(format!("{}.desktop", safe_name(name)));
+    let mut text = format!("[Desktop Entry]\nType=Application\nName={name}\nExec=xdg-open steam://rungameid/{app_id}\nCategories=Game;\n");
+    if let Some(icon) = icon {
+        text.push_str(&format!("Icon={}\n", icon.display()));
+    }
+    std::fs::write(&path, text).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
+    }
     Ok(path)
 }
 
@@ -709,12 +727,22 @@ pub fn game_icon(app: Option<&model::OwnedApp>, install_dir: &std::path::Path) -
     named.map(file).filter(|p| p.is_file()).or_else(|| std::fs::read_dir(&resources).ok()?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "icns")))
 }
 
-/// Best icon for a game: its main executable.
-#[cfg(not(target_os = "macos"))]
+/// Best icon for a game: its main executable (Windows).
+#[cfg(windows)]
 pub fn game_icon(app: Option<&model::OwnedApp>, install_dir: &std::path::Path) -> Option<PathBuf> {
     let exe = app?.launch.iter().find(|l| l.runs_on_this_os() && l.executable.to_lowercase().ends_with(".exe"))?;
     let p = install_dir.join(exe.executable.replace('/', "\\"));
     p.exists().then_some(p)
+}
+
+/// Best icon for a game on Linux: an icon image in the install directory if present.
+#[cfg(target_os = "linux")]
+pub fn game_icon(_app: Option<&model::OwnedApp>, install_dir: &std::path::Path) -> Option<PathBuf> {
+    std::fs::read_dir(install_dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|x| x.to_str()).is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "png" | "svg" | "ico" | "xpm")))
 }
 
 #[cfg(test)]

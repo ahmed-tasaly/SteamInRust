@@ -180,12 +180,25 @@ pub fn scripts(library: &Path, app_id: AppId) -> Vec<(PathBuf, PathBuf)> {
     let read = |id: AppId| std::fs::read_to_string(apps.join(format!("appmanifest_{id}.acf"))).ok().and_then(|t| vdf::parse(&t).ok());
     let Some(doc) = read(app_id) else { return Vec::new() };
     let Some(state) = doc.obj("AppState") else { return Vec::new() };
-    let dir_of = |s: &vdf::Obj| apps.join("common").join(s.str("installdir").unwrap_or_default());
+    let common = apps.join("common");
+    let dir_of = |s: &vdf::Obj| -> Option<PathBuf> {
+        let folder = s.str("installdir").unwrap_or_default();
+        depot::install::validate_folder_name(folder).ok().map(|f| common.join(f))
+    };
+    let push_script = |out: &mut Vec<(PathBuf, PathBuf)>, base: &Path, rel: &str| {
+        if let Ok(safe_rel) = depot::install::validate_rel_path(rel) {
+            let candidate = base.join(safe_rel);
+            if candidate.is_file() {
+                out.push((candidate, base.to_path_buf()));
+            }
+        }
+    };
     let mut out = Vec::new();
-    let game_dir = dir_of(state);
-    for (_, rel) in state.obj("InstallScripts").map(|o| o.iter().collect::<Vec<_>>()).unwrap_or_default() {
-        if let Some(rel) = rel.as_str() {
-            out.push((game_dir.join(rel.replace('\\', "/")), game_dir.clone()));
+    if let Some(game_dir) = dir_of(state) {
+        for (_, rel) in state.obj("InstallScripts").map(|o| o.iter().collect::<Vec<_>>()).unwrap_or_default() {
+            if let Some(rel) = rel.as_str() {
+                push_script(&mut out, &game_dir, rel);
+            }
         }
     }
     // depot -> the app it comes from (228980 for Steam's redistributables).
@@ -198,15 +211,14 @@ pub fn scripts(library: &Path, app_id: AppId) -> Vec<(PathBuf, PathBuf)> {
     for (from, depots) in by_app {
         let Some(doc) = read(from) else { continue };
         let Some(shared) = doc.obj("AppState") else { continue };
-        let dir = dir_of(shared);
+        let Some(dir) = dir_of(shared) else { continue };
         let Some(list) = shared.obj("InstallScripts") else { continue };
         for d in depots {
             if let Some(rel) = list.str(&d) {
-                out.push((dir.join(rel.replace('\\', "/")), dir.clone()));
+                push_script(&mut out, &dir, rel);
             }
         }
     }
-    out.retain(|(p, _)| p.is_file());
     out
 }
 
@@ -399,10 +411,15 @@ fn elevated(steps: &[Step], progress: &dyn Fn(usize, &str)) -> Result<Vec<(Strin
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
     use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
-    let dir = std::env::temp_dir().join(format!("SteamInRust-setup-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    use std::io::Write;
+    let nonce: u64 = rand::random();
+    let dir = std::env::temp_dir().join(format!("SteamInRust-setup-{}-{nonce:016x}", std::process::id()));
+    std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
     let file = dir.join("steps.json");
-    std::fs::write(&file, serde_json::to_string(steps).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string(steps).map_err(|e| e.to_string())?;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&file).map_err(|e| e.to_string())?;
+    f.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
+    drop(f);
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
     let (verb, file_w, params) = (wide("runas"), wide(&exe.to_string_lossy()), wide(&format!("--install-script-steps \"{}\"", file.display())));

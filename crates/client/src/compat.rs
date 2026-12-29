@@ -24,8 +24,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// Is Steam Play offered on this system? (Only the Mac for now.)
-pub const SUPPORTED: bool = cfg!(target_os = "macos");
+/// Is Steam Play offered on this system? (macOS and Linux.)
+pub const SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 
 /// What kind of runner it is (they start differently).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,12 +176,24 @@ pub fn rescan() -> Vec<Runner> {
     runners()
 }
 
-/// Folders apps are installed in: `/Applications`, `~/Applications`, and
-/// ours (the Wine build SteamInRust installs, see [`install_wine`]).
+/// Folders apps or compatibility tools are installed in.
 fn search_roots() -> Vec<PathBuf> {
-    let mut roots = vec![PathBuf::from("/Applications")];
-    if let Some(home) = std::env::var_os("HOME") {
-        roots.push(PathBuf::from(home).join("Applications"));
+    let mut roots = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        roots.push(PathBuf::from("/Applications"));
+        if let Some(home) = std::env::var_os("HOME") {
+            roots.push(PathBuf::from(home).join("Applications"));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let h = PathBuf::from(home);
+            roots.push(h.join(".steam/root/compatibilitytools.d"));
+            roots.push(h.join(".local/share/Steam/compatibilitytools.d"));
+            roots.push(h.join(".local/share/Steam/steamapps/common"));
+        }
     }
     roots.push(runners_dir());
     roots
@@ -492,6 +504,33 @@ fn scan(roots: &[PathBuf], custom: Option<PathBuf>) -> Vec<Runner> {
         let real = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
         if p.is_file() && !out.iter().any(|r| std::fs::canonicalize(&r.wine).ok().as_ref() == Some(&real)) && !out.iter().any(|r| r.name == *name) {
             out.push(Runner { id: id.to_string(), name: name.to_string(), kind: Kind::Wine, wine: p });
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for root in roots {
+            let Ok(entries) = std::fs::read_dir(root) else { continue };
+            for entry in entries.flatten() {
+                let dir = entry.path();
+                if !dir.is_dir() {
+                    continue;
+                }
+                let wine = ["files/bin/wine", "dist/bin/wine", "bin/wine"].iter().map(|rel| dir.join(rel)).find(|p| p.is_file());
+                if let Some(wine) = wine {
+                    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Proton".into());
+                    let id = format!("linux-{}", name.to_lowercase().replace(' ', "-"));
+                    if !out.iter().any(|r| r.id == id) {
+                        out.push(Runner { id, name, kind: Kind::Wine, wine });
+                    }
+                }
+            }
+        }
+        for (id, name, path) in [("wine-usr", "System Wine", "/usr/bin/wine"), ("wine64-usr", "System Wine64", "/usr/bin/wine64"), ("wine-local", "Local Wine", "/usr/local/bin/wine")] {
+            let p = PathBuf::from(path);
+            let real = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if p.is_file() && !out.iter().any(|r| std::fs::canonicalize(&r.wine).ok().as_ref() == Some(&real)) {
+                out.push(Runner { id: id.into(), name: name.into(), kind: Kind::Wine, wine: p });
+            }
         }
     }
     if let Some(c) = custom {

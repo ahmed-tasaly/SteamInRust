@@ -356,6 +356,9 @@ fn windows_system_proxy() -> Option<String> {
 /// A TCP tunnel to `endpoint` through an HTTP proxy (`CONNECT`).
 async fn tunnel(proxy: &str, endpoint: &str) -> Result<tokio::net::TcpStream> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if endpoint.is_empty() || endpoint.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+        return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid proxy tunnel endpoint")));
+    }
     let mut tcp = tokio::net::TcpStream::connect(proxy).await?;
     tcp.write_all(format!("CONNECT {endpoint} HTTP/1.1\r\nHost: {endpoint}\r\n\r\n").as_bytes()).await?;
     let mut head = Vec::new();
@@ -434,5 +437,15 @@ mod tests {
         assert_eq!(parse_windows_proxy("http=127.0.0.1:8080;https=127.0.0.1:8443;socks=127.0.0.1:1080").as_deref(), Some("127.0.0.1:8443"));
         assert_eq!(parse_windows_proxy("http=127.0.0.1:8080;socks=127.0.0.1:1080").as_deref(), Some("127.0.0.1:8080"));
         assert_eq!(parse_windows_proxy("socks=127.0.0.1:1080"), None);
+    }
+
+    #[test]
+    fn rejects_crlf_and_whitespace_in_tunnel_endpoint() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            assert!(tunnel("127.0.0.1:1", "evil.com\r\nInjected: true").await.is_err());
+            assert!(tunnel("127.0.0.1:1", "evil.com HTTP/1.1").await.is_err());
+            assert!(tunnel("127.0.0.1:1", "").await.is_err());
+        });
     }
 }

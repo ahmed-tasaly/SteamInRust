@@ -1487,9 +1487,15 @@ impl Library {
             ui.add_space(8.0);
             ui.label(w::body_s(t, t!("Program"), t.text_dim));
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut g.exe).hint_text(t!("Path to the game's .exe")).desired_width(360.0).margin(vec2(10.0, 8.0))).with_edit_menu();
+                let hint = if cfg!(windows) { t!("Path to the game's .exe") } else { t!("Path to the game's executable") };
+                ui.add(egui::TextEdit::singleline(&mut g.exe).hint_text(hint).desired_width(360.0).margin(vec2(10.0, 8.0))).with_edit_menu();
                 if w::button(ui, t, Some(icons::FOLDER), t!("Choose…"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                    if let Some(path) = rfd::FileDialog::new().add_filter("Programs", &["exe", "bat", "cmd", "lnk"]).pick_file() {
+                    let dialog = if cfg!(windows) {
+                        rfd::FileDialog::new().add_filter("Programs", &["exe", "bat", "cmd", "lnk"])
+                    } else {
+                        rfd::FileDialog::new()
+                    };
+                    if let Some(path) = dialog.pick_file() {
                         g.exe = path.display().to_string();
                         if g.name.is_empty() {
                             g.name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();

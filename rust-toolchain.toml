@@ -1,4 +1,3 @@
-# This machine has MinGW but not the MSVC linker. Switch to
-# "stable-x86_64-pc-windows-msvc" once Visual Studio Build Tools are installed.
+# Default to stable for cross-platform builds (Windows CI selects GNU via RUSTUP_TOOLCHAIN).
 [toolchain]
-channel = "stable-x86_64-pc-windows-gnu"
+channel = "stable"

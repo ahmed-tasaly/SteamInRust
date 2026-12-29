@@ -88,8 +88,9 @@ pub fn font_bold(size: f32) -> FontId {
 /// The pointer state of a widget, animated, for [`Theme::look`].
 pub fn interact(ui: &Ui, resp: &Response, selected: bool) -> Interact {
     let disabled = !ui.is_enabled();
+    let active = (resp.hovered() || resp.has_focus()) && !disabled;
     Interact {
-        hover: ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered() && !disabled, 0.12),
+        hover: ui.ctx().animate_bool_with_time(resp.id.with("hover"), active, 0.12),
         pressed: resp.is_pointer_button_down_on() && !disabled,
         selected,
         disabled,
@@ -212,6 +213,9 @@ pub fn text_box(ui: &mut Ui, t: &Theme, c: &Component, icon: Option<&str>, label
         let look = t.look(c, s);
         let sel = ui.ctx().animate_bool_with_time(resp.id.with("sel"), selected, 0.18);
         paint_box(ui, t, rect, c, &look, sel);
+        if resp.has_focus() {
+            ui.painter().rect_stroke(rect, t.radius_of(c), Stroke::new(1.5, t.accent), StrokeKind::Outside);
+        }
         let x0 = rect.center().x - (icon_w + gap + if label.is_empty() { 0.0 } else { galley.size().x }) / 2.0;
         if let Some(i) = icon {
             paint_icon(ui.painter(), pos2(x0 + icon_w / 2.0, rect.center().y), i, fid.size * 1.1, look.icon);
@@ -377,12 +381,17 @@ pub fn parse_sized(uri: &str) -> Option<(&str, bool, u32, u32)> {
     Some((url, mode == "cover", w.parse().ok()?, h.parse().ok()?))
 }
 
+const MAX_IMAGE_TRACK: usize = 4096;
+
 /// Plain URLs known missing for good, and ones asked for (see [`image_state`]).
 static SEEN: std::sync::Mutex<Option<std::collections::HashMap<String, ImageState>>> = std::sync::Mutex::new(None);
 
 fn note_state(url: &str, state: ImageState) {
     let mut guard = SEEN.lock().unwrap();
     let map = guard.get_or_insert_with(Default::default);
+    if map.len() >= MAX_IMAGE_TRACK && !map.contains_key(url) {
+        map.clear();
+    }
     if map.get(url) != Some(&state) {
         map.insert(url.to_string(), state);
     }
@@ -430,6 +439,9 @@ fn load_sized(ui: &Ui, url: &str, size: Vec2, cover: bool) -> (ImageState, Optio
             let now = ui.input(|i| i.time);
             let mut guard = FAILED.lock().unwrap();
             let map = guard.get_or_insert_with(Default::default);
+            if map.len() >= MAX_IMAGE_TRACK && !map.contains_key(url) {
+                map.clear();
+            }
             let entry = map.entry(url.to_string()).or_insert((0, now));
             // Wait 1 s, 2 s, 4 s… up to 30 s between attempts.
             if now - entry.1 > f64::from(1u32 << entry.0.min(5)).min(30.0) {
