@@ -21,7 +21,9 @@ use futures_util::StreamExt;
 use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
+#[cfg(not(any(windows, unix)))]
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -57,8 +59,10 @@ pub struct Progress {
     /// Bytes actually written to disk (not files found already complete),
     /// for an honest disk speed.
     pub written: AtomicU64,
-    /// KB/s, 0 = unlimited.
+    /// KB/s, 0 = unlimited. Use set_limit_kbps to change a running transfer.
     pub limit_kbps: AtomicU64,
+    next_chunk: std::sync::Mutex<Option<Instant>>,
+    limit_changed: tokio::sync::Notify,
     /// Parallel chunk downloads.
     pub concurrency: AtomicU32,
     pub phase: std::sync::Mutex<Phase>,
@@ -78,6 +82,27 @@ pub enum Phase {
 }
 
 impl Progress {
+    /// A speed change starts a fresh budget. Already received bytes must not
+    /// turn into a long wait when the player lowers the limit mid-download.
+    pub fn set_limit_kbps(&self, limit: u64) {
+        let mut next = self.next_chunk.lock().unwrap();
+        if self.limit_kbps.swap(limit, Ordering::Relaxed) != limit {
+            *next = None;
+            self.limit_changed.notify_waiters();
+        }
+    }
+
+    fn chunk_deadline(&self, bytes: u64, now: Instant) -> Option<Instant> {
+        let mut next = self.next_chunk.lock().unwrap();
+        let limit = self.limit_kbps.load(Ordering::Relaxed);
+        if limit == 0 {
+            return None;
+        }
+        let cost = Duration::from_secs_f64(bytes as f64 / (limit as f64 * 1024.0));
+        *next = Some(next.unwrap_or(now).max(now) + cost);
+        *next
+    }
+
     pub fn set_phase(&self, p: Phase) {
         *self.phase.lock().unwrap() = p;
     }
@@ -104,7 +129,7 @@ pub struct Report {
 }
 
 /// How often finished chunks are noted in the resume record.
-const SAVE_EVERY: Duration = Duration::from_secs(2);
+const SAVE_EVERY: Duration = Duration::from_secs(10);
 
 /// One unit of work: produce `chunk` for `file` (download or copy).
 struct Work {
@@ -620,7 +645,6 @@ pub async fn update(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, how: Patchin
 
     progress.set_phase(Phase::Downloading);
     let reused = Arc::new(AtomicU64::new(0));
-    let started = Instant::now();
     let concurrency = progress.concurrency.load(Ordering::Relaxed).clamp(1, 64) as usize;
     let cpu = Arc::new(Semaphore::new(unpack_threads(std::thread::available_parallelism().map_or(1, |n| n.get()))));
     // Twice as many chunks under way as connections: the connections stay
@@ -648,7 +672,15 @@ pub async fn update(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, how: Patchin
         m.is_some()
     });
     let sources: Arc<Vec<PathBuf>> = Arc::new(sources.into_iter().map(|(path, _)| path).collect());
-    let writer = Arc::new(Writer { files, remaining, progress: progress.clone(), checkpoint: checkpoint.clone(), hold });
+    let handle_count = files.len();
+    let writer = Arc::new(Writer {
+        files,
+        remaining,
+        handles: std::sync::Mutex::new((0..handle_count).map(|_| None).collect()),
+        progress: progress.clone(),
+        checkpoint: checkpoint.clone(),
+        hold,
+    });
     let mut result: Result<()> = Ok(());
     match copy_moved(moved, &moves, &sources, &writer, &disk, &reused).await {
         Ok(lost) => work.extend(lost),
@@ -685,7 +717,7 @@ pub async fn update(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, how: Patchin
                         progress.download_total.fetch_add(w.chunk.compressed as u64, Ordering::Relaxed);
                     }
                     loop {
-                        match download(&cdn, &w, &progress, started, &net, &cpu, &ended).await {
+                        match download(&cdn, &w, &progress, &net, &cpu, &ended).await {
                             Ok(d) => break d,
                             // Paused meanwhile (the connection dropped, say):
                             // try again once the download resumes.
@@ -713,6 +745,7 @@ pub async fn update(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, how: Patchin
         // Writes already handed to the disk finish first: nothing may touch
         // these files once this returns.
         let _ = disk.acquire_many(under_way as u32).await;
+        writer.drop_all_handles();
         // Keep what made it to disk for the next attempt (a cancelled
         // download is cleaned up by the caller instead).
         if !matches!(e, Error::Cancelled) || writer.hold {
@@ -829,6 +862,9 @@ struct Writer {
     files: Vec<Planned>,
     /// Chunks still to write, per file.
     remaining: Vec<AtomicUsize>,
+    /// Open write handles cached per active file (avoids per-chunk open/close
+    /// and symlink checks on Windows/macOS/Linux, #355).
+    handles: std::sync::Mutex<Vec<Option<Arc<fs::File>>>>,
     progress: Arc<Progress>,
     checkpoint: Arc<Checkpoint>,
     /// Make them final all together at the end, not one by one.
@@ -836,15 +872,46 @@ struct Writer {
 }
 
 impl Writer {
+    fn open_handle(&self, file_idx: usize) -> Result<Arc<fs::File>> {
+        {
+            let guard = self.handles.lock().unwrap();
+            if let Some(h) = &guard[file_idx] {
+                return Ok(h.clone());
+            }
+        }
+        let target = self.files[file_idx].target();
+        ensure_not_symlink(&target)?;
+        let f = Arc::new(OpenOptions::new().write(true).open(&target)?);
+        let mut guard = self.handles.lock().unwrap();
+        if let Some(existing) = &guard[file_idx] {
+            return Ok(existing.clone());
+        }
+        guard[file_idx] = Some(f.clone());
+        Ok(f)
+    }
+
+    fn drop_handle(&self, file_idx: usize) {
+        self.handles.lock().unwrap()[file_idx] = None;
+    }
+
+    fn drop_all_handles(&self) {
+        for slot in self.handles.lock().unwrap().iter_mut() {
+            *slot = None;
+        }
+    }
+
     /// The write and its notes go together: a chunk that reached the disk is
     /// noted even if another one fails meanwhile.
     fn put(&self, w: &Work, data: &[u8]) -> Result<()> {
         let f = &self.files[w.file];
-        write_at(&f.target(), w.chunk.offset, data)?;
+        let handle = self.open_handle(w.file)?;
+        write_at_handle(&handle, w.chunk.offset, data)?;
+        drop(handle);
         self.checkpoint.wrote(w.file, w.index);
         self.progress.disk_done.fetch_add(data.len() as u64, Ordering::Relaxed);
         self.progress.written.fetch_add(data.len() as u64, Ordering::Relaxed);
         if self.remaining[w.file].fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.drop_handle(w.file);
             if !self.hold {
                 f.finish()?;
                 self.checkpoint.finished(w.file);
@@ -857,6 +924,7 @@ impl Writer {
     /// Every chunk of every file is written: complete the update. Without the
     /// journal it can only go forward, so that goes once all is on the disk.
     fn finish_all(&self, dir: &Path) -> Result<()> {
+        self.drop_all_handles();
         for f in self.files.iter().filter(|f| f.in_place) {
             OpenOptions::new().write(true).open(&f.path)?.sync_all()?;
         }
@@ -994,7 +1062,7 @@ async fn blocking<T: Send + 'static>(slots: &Arc<Semaphore>, work: impl FnOnce()
     run.await.map_err(|e| if e.is_panic() { std::panic::resume_unwind(e.into_panic()) } else { Error::Cancelled })
 }
 
-async fn download(cdn: &Cdn, w: &Work, progress: &Progress, started: Instant, net: &Semaphore, cpu: &Arc<Semaphore>, ended: &Semaphore) -> Result<Vec<u8>> {
+async fn download(cdn: &Cdn, w: &Work, progress: &Progress, net: &Semaphore, cpu: &Arc<Semaphore>, ended: &Semaphore) -> Result<Vec<u8>> {
     let mut last = None;
     for _ in 0..3 {
         let fetch = async {
@@ -1007,8 +1075,10 @@ async fn download(cdn: &Cdn, w: &Work, progress: &Progress, started: Instant, ne
         let unpacked = on_cpu(cpu, move || chunk::decode(&raw, &key).map(|data| chunk::verify(&data, &sha).then_some(data))).await?;
         match unpacked {
             Ok(Some(data)) => {
-                let total = progress.downloaded.fetch_add(len, Ordering::Relaxed) + len;
-                until_ended(ended, throttle(progress, total, started)).await;
+                progress.downloaded.fetch_add(len, Ordering::Relaxed);
+                if progress.limit_kbps.load(Ordering::Relaxed) != 0 {
+                    until_ended(ended, throttle(progress, len)).await;
+                }
                 return Ok(data);
             }
             Ok(None) => last = Some(Error::Format(format!("chunk {} failed verification", chunk::hex(&w.chunk.sha)))),
@@ -1045,16 +1115,48 @@ async fn wait_while_paused(progress: &Progress) -> Result<()> {
     }
 }
 
-/// Keep the average rate under the user's limit.
-async fn throttle(progress: &Progress, total: u64, started: Instant) {
-    let limit = progress.limit_kbps.load(Ordering::Relaxed);
-    if limit == 0 {
-        return;
+/// Parallel downloads share a single schedule. Subscribe before reserving
+/// a slot so a change can't be missed between calculating and waiting.
+async fn throttle(progress: &Progress, bytes: u64) {
+    let changed = progress.limit_changed.notified();
+    if let Some(deadline) = progress.chunk_deadline(bytes, Instant::now()) {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline.into()) => {}
+            _ = changed => {}
+        }
     }
-    let should_take = Duration::from_secs_f64(total as f64 / (limit as f64 * 1024.0));
-    let took = started.elapsed();
-    if should_take > took {
-        tokio::time::sleep(should_take - took).await;
+}
+
+#[cfg(test)]
+mod bandwidth_tests {
+    use super::*;
+
+    #[test]
+    fn chunks_share_the_budget_only_until_the_rate_changes() {
+        let p = Progress::default();
+        let now = Instant::now();
+        p.downloaded.store(20_000_000_000, Ordering::Relaxed);
+        assert_eq!(p.chunk_deadline(1024, now), None);
+        p.set_limit_kbps(1024);
+        assert_eq!(p.chunk_deadline(1024 * 1024, now), Some(now + Duration::from_secs(1)));
+        p.set_limit_kbps(1024);
+        assert_eq!(p.chunk_deadline(1024 * 1024, now), Some(now + Duration::from_secs(2)));
+        p.set_limit_kbps(512);
+        assert_eq!(p.chunk_deadline(512 * 1024, now), Some(now + Duration::from_secs(1)));
+        p.set_limit_kbps(0);
+        assert_eq!(p.chunk_deadline(1024, now), None);
+    }
+
+    #[tokio::test]
+    async fn restoring_the_limit_releases_waiting_chunks() {
+        let p = Progress::default();
+        p.set_limit_kbps(256);
+        let wait = throttle(&p, 16 * 1024 * 1024);
+        tokio::pin!(wait);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        p.set_limit_kbps(0);
+        assert!(wait.as_mut().poll(&mut cx).is_ready());
     }
 }
 
@@ -1070,19 +1172,42 @@ fn read_range(path: &Path, offset: u64, len: usize) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-fn write_at(path: &Path, offset: u64, data: &[u8]) -> Result<()> {
-    ensure_not_symlink(path)?;
-    let mut options = OpenOptions::new();
-    options.write(true);
-    // Straight to the disk: what Windows would keep in memory has to be
-    // flushed for the resume record, and every write to that file waits for
-    // the flush (over a second each time, in a big file).
+/// Write `data` at `offset` on an already-open file handle using OS-buffered
+/// positioned writes (no per-chunk open/close or `FILE_FLAG_WRITE_THROUGH`, #355).
+fn write_at_handle(file: &fs::File, mut offset: u64, mut data: &[u8]) -> Result<()> {
     #[cfg(windows)]
-    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, windows_sys::Win32::Storage::FileSystem::FILE_FLAG_WRITE_THROUGH);
-    let mut f = options.open(path)?;
-    f.seek(SeekFrom::Start(offset))?;
-    f.write_all(data)?;
-    Ok(())
+    {
+        use std::os::windows::fs::FileExt;
+        while !data.is_empty() {
+            let n = file.seek_write(data, offset)?;
+            if n == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
+            }
+            data = &data[n..];
+            offset += n as u64;
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        while !data.is_empty() {
+            let n = file.write_at(data, offset)?;
+            if n == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
+            }
+            data = &data[n..];
+            offset += n as u64;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let mut f = file;
+        f.seek(SeekFrom::Start(offset))?;
+        f.write_all(data)?;
+        Ok(())
+    }
 }
 
 /// What Windows doesn't need: links inside the game (macOS app bundles are

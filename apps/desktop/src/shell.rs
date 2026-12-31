@@ -13,6 +13,8 @@ use ui::{Theme, icons, widgets as w};
 
 #[path = "shell_client.rs"]
 mod like_client;
+#[path = "shell_order.rs"]
+mod order;
 
 /// The main window, laid out by the theme ([`ui::theme::Layout`]): the top
 /// bar (sections, friends, notifications, account, window buttons), the
@@ -86,43 +88,76 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
             client: &app.client,
             actions: &mut *actions,
         };
+        let page_rect = ui.max_rect();
         if !app.registry.show_page(&page, ui, env) {
             w::empty(ui, &t, icons::WARNING, "Page not found", &page);
         }
-        // Right-click page context menu for Store and Community (#303).
+        // Right-click page context menu for Store and Community (#303) without
+        // placing ANY `ui.interact` rect over the page, so clicks, text
+        // selection, and cursor icons are never interfered with (#312, #313).
         if matches!(page.as_str(), "store" | "community" | "hub" | "workshop") {
-            let url = page_url(&page, app.current_arg.as_deref());
-            let bg = ui.interact(ui.max_rect(), ui.scope_id().with("page-ctx-menu"), Sense::click());
-            bg.context_menu(|ui| {
-                ui.set_min_width(210.0);
-                let back_on = !app.back.is_empty();
-                if ui.add_enabled_ui(back_on, |ui| w::menu_item(ui, &t, icons::ARROW_LEFT, t!("Back"))).inner.clicked() {
-                    app.go_back();
-                    ui.close();
+            let menu_id = ui.scope_id().with("page-ctx-menu-pos");
+            let mut open_pos: Option<egui::Pos2> = ui.data(|d| d.get_temp(menu_id));
+            let (secondary, primary, esc, ptr_pos) = ui.input(|i| (i.pointer.secondary_clicked(), i.pointer.primary_clicked(), i.key_pressed(egui::Key::Escape), i.pointer.interact_pos()));
+            if secondary {
+                if let Some(pos) = ptr_pos.filter(|p| page_rect.contains(*p)) {
+                    let any_popup = egui::Popup::is_any_open(ui.ctx());
+                    if !any_popup {
+                        open_pos = Some(pos);
+                    }
                 }
-                let fwd_on = !app.forward.is_empty();
-                if ui.add_enabled_ui(fwd_on, |ui| w::menu_item(ui, &t, icons::ARROW_RIGHT, t!("Forward"))).inner.clicked() {
-                    app.go_forward();
-                    ui.close();
-                }
-                if let Some(url) = &url {
-                    ui.separator();
-                    if w::menu_item(ui, &t, icons::COPY, t!("Copy page URL")).clicked() {
-                        ui.ctx().copy_text(url.clone());
-                        let now = ui.ctx().input(|i| i.time);
-                        app.toasts.push(crate::app::Toast {
-                            title: t!("Copied page URL").into(),
-                            body: String::new(),
-                            until: now + 2.5,
-                            avatar: None,
-                            report_error: None,
+            }
+            if esc {
+                open_pos = None;
+            }
+            if let Some(pos) = open_pos {
+                let area = egui::Area::new(egui::Id::unique("page-ctx-menu-area"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(pos)
+                    .show(ui.ctx(), |ui| {
+                        w::menu_panel(ui, &t, |ui| {
+                            ui.set_min_width(210.0);
+                            let url = page_url(&page, app.current_arg.as_deref());
+                            let back_on = !app.back.is_empty();
+                            if ui.add_enabled_ui(back_on, |ui| w::menu_item(ui, &t, icons::ARROW_LEFT, t!("Back"))).inner.clicked() {
+                                app.go_back();
+                                open_pos = None;
+                            }
+                            let fwd_on = !app.forward.is_empty();
+                            if ui.add_enabled_ui(fwd_on, |ui| w::menu_item(ui, &t, icons::ARROW_RIGHT, t!("Forward"))).inner.clicked() {
+                                app.go_forward();
+                                open_pos = None;
+                            }
+                            if let Some(url) = &url {
+                                ui.separator();
+                                if w::menu_item(ui, &t, icons::COPY, t!("Copy page URL")).clicked() {
+                                    ui.ctx().copy_text(url.clone());
+                                    let now = ui.ctx().input(|i| i.time);
+                                    app.toasts.push(crate::app::Toast {
+                                        title: t!("Copied page URL").into(),
+                                        body: String::new(),
+                                        until: now + 2.5,
+                                        avatar: None,
+                                        report_error: None,
+                                    });
+                                    open_pos = None;
+                                }
+                                if w::menu_item(ui, &t, icons::EXTERNAL, t!("Open in browser")).clicked() {
+                                    crate::links::open_http(url);
+                                    open_pos = None;
+                                }
+                            }
                         });
-                        ui.close();
-                    }
-                    if w::menu_item(ui, &t, icons::EXTERNAL, t!("Open in browser")).clicked() {
-                        crate::links::open_http(url);
-                        ui.close();
-                    }
+                    });
+                if primary && !area.response.rect.contains(ptr_pos.unwrap_or(egui::Pos2::ZERO)) {
+                    open_pos = None;
+                }
+            }
+            ui.data_mut(|d| {
+                if let Some(p) = open_pos {
+                    d.insert_temp(menu_id, p);
+                } else {
+                    d.remove::<egui::Pos2>(menu_id);
                 }
             });
         }
@@ -156,8 +191,8 @@ fn sz(t: &Theme, px: f32) -> f32 {
 }
 
 /// The main sections, in the design's order: Store, Community, you,
-/// Library, Downloads; then pages extensions add as main pages.
-/// (id, label, icon)
+/// Library, Downloads; then pages extensions add as main pages. Or in the
+/// order the user dragged them into. (id, label, icon)
 fn nav_items(app: &SteamApp) -> Vec<(String, String, String)> {
     let pages = app.registry.pages();
     let name = if app.state.persona_name.is_empty() { app.state.account.clone() } else { app.state.persona_name.clone() };
@@ -177,6 +212,7 @@ fn nav_items(app: &SteamApp) -> Vec<(String, String, String)> {
     for p in pages.iter().filter(|p| p.placement == Placement::Main && !order.contains(&p.id.as_str()) && p.id != "community") {
         tabs.push((p.id.clone(), i18n::tr_dyn(&p.title), p.icon.clone()));
     }
+    order::arrange(&mut tabs, &app.prefs.section_order, |(id, _, _)| id);
     tabs
 }
 
@@ -379,7 +415,11 @@ fn top_bar(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
     let current = current_section(app);
     let mut tabs: Vec<(String, String)> = nav_items(app).into_iter().map(|(id, label, _)| (id, label)).collect();
     let plugin_pages: Vec<_> = pages.iter().filter(|p| p.placement == Placement::Apps).collect();
-    let plugins_label = format!("{} {}", t!("Plugins"), icons::CARET_DOWN);
+    if !plugin_pages.is_empty() {
+        tabs.push((order::PLUGINS_MENU.into(), format!("{} {}", t!("Plugins"), icons::CARET_DOWN)));
+        order::arrange(&mut tabs, &app.prefs.section_order, |(id, _)| id);
+    }
+    let all: Vec<String> = tabs.iter().map(|(id, _)| id.clone()).collect();
 
     // Spread the sections out: 66 px apart in the design, closer (and a
     // size smaller) when the window is narrow.
@@ -394,12 +434,9 @@ fn top_bar(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
         if tabs.iter().any(|(id, _)| id == "downloads") {
             sum += downloads_extra(app);
         }
-        if !plugin_pages.is_empty() {
-            sum += width(&plugins_label);
-        }
         sum
     };
-    let count = |tabs: &[(String, String)]| (tabs.len() + usize::from(!plugin_pages.is_empty())) as f32;
+    let count = |tabs: &[(String, String)]| tabs.len() as f32;
     let full_size = t.font_of(section).size;
     let mut size = full_size;
     let mut used = measure(&tabs, size);
@@ -421,29 +458,40 @@ fn top_bar(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
     let count = count(&tabs) as usize;
     let gap = ((room - used) / count.max(1) as f32).clamp(14.0, 66.0);
 
+    // Drag one to move it (the arrows and the logo aren't part of this).
+    let mut strip = order::Strip::new(ui);
     for (id, label) in &tabs {
         if ui.available_width() < gap + 40.0 {
             break;
         }
         ui.add_space(gap);
-        let r = w::section_tab_sized(ui, t, label, current == section_of(id), t.layout.top_bar_height, size);
-        let r = if id == "downloads" { downloads_status(app, ui, t, r) } else { r };
+        let plugins = id == order::PLUGINS_MENU;
+        let open = if plugins { plugin_pages.iter().any(|p| p.id == app.prefs.page) } else { current == section_of(id) };
+        let r = strip.tab(ui, id, |ui| {
+            let r = w::section_tab_sized(ui, t, label, open, t.layout.top_bar_height, size).interact(Sense::click_and_drag());
+            if id == "downloads" { downloads_status(app, ui, t, r) } else { r }
+        });
+        if plugins {
+            egui::Popup::menu(&r).width(220.0).show(|ui| {
+                for p in &plugin_pages {
+                    if w::menu_item(ui, t, &p.icon, &p.title).clicked() {
+                        actions.push(Action::Navigate { page: p.id.clone(), arg: None });
+                    }
+                }
+            });
+            continue;
+        }
         if r.clicked() {
             actions.push(Action::Navigate { page: id.clone(), arg: None });
         }
-        section_menu(app, ui, t, id, &r, actions);
+        if strip.dragging() {
+            close_section_menu(ui, id);
+        } else {
+            section_menu(app, ui, t, id, &r, actions);
+        }
     }
-    if !plugin_pages.is_empty() && ui.available_width() >= gap + 40.0 {
-        ui.add_space(gap);
-        let active = plugin_pages.iter().any(|p| p.id == app.prefs.page);
-        let resp = w::section_tab_sized(ui, t, &plugins_label, active, t.layout.top_bar_height, size);
-        egui::Popup::menu(&resp).width(220.0).show(|ui| {
-            for p in &plugin_pages {
-                if w::menu_item(ui, t, &p.icon, &p.title).clicked() {
-                    actions.push(Action::Navigate { page: p.id.clone(), arg: None });
-                }
-            }
-        });
+    if let Some(order) = strip.finish(ui, &app.prefs.section_order, &all) {
+        app.prefs.section_order = order;
     }
 }
 
@@ -468,10 +516,13 @@ fn section_menu(app: &mut SteamApp, ui: &mut Ui, t: &Theme, section: &str, tab: 
             (icons::MONITOR, t!("Broadcasts").into(), crate::builtin::community_home::PAGE, Some("broadcasts")),
         ],
         "profile" => vec![
+            (icons::USERS, t!("Activity").into(), crate::builtin::community_home::PAGE, Some("friends")),
             (icons::USER_CIRCLE, t!("Profile").into(), "profile", None),
-            (icons::BACKPACK, t!("Inventory").into(), "inventory", None),
-            (icons::MEDAL, t!("Badges").into(), "profile", Some("badges")),
             (icons::USERS, t!("Friends").into(), "profile", Some("friends")),
+            (icons::USERS, t!("Groups").into(), "profile", Some("groups")),
+            (icons::IMAGE, t!("Content").into(), "profile", Some("screenshots")),
+            (icons::MEDAL, t!("Badges").into(), "profile", Some("badges")),
+            (icons::BACKPACK, t!("Inventory").into(), "inventory", None),
             (icons::PAINT, t!("Edit profile").into(), "profile", Some("edit")),
         ],
         "library" => vec![
@@ -481,8 +532,8 @@ fn section_menu(app: &mut SteamApp, ui: &mut Ui, t: &Theme, section: &str, tab: 
         ],
         _ => return,
     };
-    let id = egui::Id::unique(("section-menu", section));
-    let Some(area) = hover_popup(ui, id, tab, |ui| {
+    let id = section_menu_id(section);
+    let Some(area) = hover_popup(ui, id, t, tab, |ui| {
         let mut picked = None;
         for (icon, label, page, arg) in &items {
             if w::menu_item(ui, t, icon, label).clicked() {
@@ -504,19 +555,54 @@ fn section_menu(app: &mut SteamApp, ui: &mut Ui, t: &Theme, section: &str, tab: 
     }
 }
 
+fn section_menu_id(section: &str) -> egui::Id {
+    egui::Id::unique(("section-menu", section))
+}
+
+/// Close a section's menu until the pointer leaves the section.
+fn close_section_menu(ui: &Ui, section: &str) {
+    let id = section_menu_id(section);
+    ui.data_mut(|d| {
+        d.remove::<Rect>(id.with("rect"));
+        d.insert_temp(id.with("dismissed"), true);
+    });
+}
+
+/// How long the pointer rests on a section before its menu opens, in seconds.
+const HOVER_PAUSE: f64 = 0.15;
+
 /// A menu shown while the pointer is on `anchor` or on the menu itself,
 /// opening after a short pause (so passing over doesn't flash it), right
 /// under the anchor. `None` while closed; else what `add` returned.
-fn hover_popup<R>(ui: &mut Ui, id: egui::Id, anchor: &egui::Response, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+///
+/// Resting beside the anchor, on the next section, closes it after that same
+/// pause, just as the next section's own menu opens.
+fn hover_popup<R>(ui: &mut Ui, id: egui::Id, theme: &Theme, anchor: &egui::Response, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     let now = ui.input(|i| i.time);
     let pointer = ui.input(|i| i.pointer.hover_pos());
     let popup_rect: Option<Rect> = ui.data(|d| d.get_temp(id.with("rect")));
-    let over_popup = pointer.zip(popup_rect).is_some_and(|(p, r)| r.expand(4.0).contains(p));
     let over_anchor = pointer.is_some_and(|p| anchor.rect.contains(p)) && anchor.hovered();
+    // On the menu, or on the way to it: under the anchor's row, or in the
+    // anchor's own column.
+    let near_popup = pointer.zip(popup_rect).is_some_and(|(p, r)| {
+        let reach = r.expand(4.0).union(anchor.rect);
+        reach.contains(p) && (p.y > anchor.rect.bottom() || anchor.rect.x_range().contains(p.x))
+    });
+    // Beside the anchor, above the menu: on another section, maybe only
+    // passing over its corner on the way down to the menu.
+    let beside = pointer.zip(popup_rect).is_some_and(|(p, r)| r.expand(4.0).x_range().contains(p.x) && anchor.rect.y_range().contains(p.y));
+    let passing = !over_anchor && !near_popup && beside && {
+        let since: f64 = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(id.with("beside"), || now));
+        now - since < HOVER_PAUSE
+    };
+    if over_anchor || near_popup {
+        ui.data_mut(|d| d.remove::<f64>(id.with("beside")));
+    }
     let dismissed: bool = ui.data(|d| d.get_temp(id.with("dismissed"))).unwrap_or(false);
-    if !over_anchor && !over_popup {
+    if !over_anchor && !near_popup && !passing {
         ui.data_mut(|d| {
             d.remove::<f64>(id);
+            d.remove::<f64>(id.with("beside"));
             d.remove::<Rect>(id.with("rect"));
             d.remove::<bool>(id.with("dismissed"));
         });
@@ -527,21 +613,27 @@ fn hover_popup<R>(ui: &mut Ui, id: egui::Id, anchor: &egui::Response, add: impl 
         return None;
     }
     let since: f64 = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || now));
-    if now - since < 0.15 && popup_rect.is_none() {
+    if now - since < HOVER_PAUSE && popup_rect.is_none() {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
         return None;
     }
-    let t = ui.visuals().clone();
-    let pos = egui::pos2(anchor.rect.left() - 4.0, anchor.rect.bottom() - 8.0);
+    let v = ui.visuals().clone();
+    // Place cleanly below the trigger (and below the active tab underline in
+    // the client header), clamped inside the window width (#317).
+    let gap = if theme.is_client(Area::Header) { theme.px(10.0) } else { 2.0 };
+    let menu_w = 200.0;
+    let screen = ui.ctx().content_rect();
+    let pos_x = anchor.rect.left().clamp(screen.left() + 4.0, (screen.right() - menu_w - 16.0).max(screen.left() + 4.0));
+    let pos = egui::pos2(pos_x, anchor.rect.bottom() + gap);
     let area = egui::Area::new(id.with("area")).order(egui::Order::Foreground).fixed_pos(pos).show(ui.ctx(), |ui| {
-        egui::Frame::menu(ui.style()).fill(t.window_fill).show(ui, |ui| {
-            ui.set_min_width(200.0);
+        egui::Frame::menu(ui.style()).fill(v.window_fill).show(ui, |ui| {
+            ui.set_min_width(menu_w);
             add(ui)
         })
         .inner
     });
     ui.data_mut(|d| d.insert_temp(id.with("rect"), area.response.rect));
-    ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(if passing { 60 } else { 150 }));
     Some(area.inner)
 }
 
@@ -563,13 +655,21 @@ fn nav_arrow(ui: &mut Ui, t: &Theme, icon: &str, tip: &str, enabled: bool) -> eg
     if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
 }
 
+/// The current download, if any.
+fn active_status(app: &SteamApp) -> Option<&model::DownloadStatus> {
+    app.state.downloads.values().find(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
+}
+
 /// The current download, if any: (app, fraction done, paused).
 fn active_download(app: &SteamApp) -> Option<(model::AppId, f32, bool)> {
-    app.state
-        .downloads
-        .values()
-        .find(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
-        .map(|d| (d.app_id, d.fraction(), d.paused))
+    active_status(app).map(|d| (d.app_id, d.fraction(), d.paused))
+}
+
+/// How fast the current download comes in and is written to disk, for
+/// tooltips; nothing while it's paused or only checking files.
+fn download_speeds(app: &SteamApp) -> Option<String> {
+    let d = active_status(app).filter(|d| !d.paused && !d.verifying())?;
+    Some(t!("Network {net}/s · Disk {disk}/s", net = ui::bytes(d.speed), disk = ui::bytes(d.disk_speed)))
 }
 
 /// Room the download ring and percentage take after "DOWNLOADS".
@@ -584,7 +684,7 @@ fn downloads_status(app: &SteamApp, ui: &mut Ui, t: &Theme, tab: egui::Response)
     let Some((id, fraction, paused)) = active_download(app) else {
         return if waiting > 0 { tab.on_hover_text(t!("{n} queued", n = waiting)) } else { tab };
     };
-    let (rect, resp) = ui.allocate_exact_size(vec2(56.0, t.layout.top_bar_height), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(56.0, t.layout.top_bar_height), Sense::click_and_drag());
     let c = egui::pos2(rect.left() + 4.0 + 7.5, rect.center().y);
     w::progress_ring(ui.painter(), t, c, 7.5, fraction);
     let pct = format!("{:.0}%", fraction * 100.0);
@@ -592,6 +692,9 @@ fn downloads_status(app: &SteamApp, ui: &mut Ui, t: &Theme, tab: egui::Response)
     let name = app.state.app_name(id).unwrap_or("").to_string();
     let pct = format!("{:.0}", fraction * 100.0);
     let mut tip = if paused { t!("{game}: paused at {pct}%", game = name, pct = pct) } else { t!("{game}: {pct}%", game = name, pct = pct) };
+    if let Some(speeds) = download_speeds(app) {
+        tip = format!("{tip}\n{speeds}");
+    }
     if waiting > 1 {
         tip = format!("{tip}\n{}", t!("+{n} queued", n = waiting - 1));
     }
@@ -1028,8 +1131,8 @@ fn app_menu(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action
         if item(ui, icons::GEAR, t!("Settings")) {
             actions.push(Action::Navigate { page: "settings".into(), arg: None });
         }
-        if item(ui, icons::REFRESH, t!("Client Updates")) {
-            actions.push(Action::Navigate { page: "settings".into(), arg: Some("about".into()) });
+        if item(ui, icons::REFRESH, t!("Check for updates")) {
+            crate::updater::check(ui.ctx().clone(), true);
         }
         if item(ui, icons::KEY, t!("Activate a product…")) {
             app.activate = Some(Default::default());
@@ -1343,6 +1446,9 @@ fn status_bar(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
                 let text = if d.paused { t!("{game}: paused at {pct}%", game = name, pct = format!("{pct:.0}")) } else { t!("{game}: {pct}%", game = name, pct = format!("{pct:.0}")) };
                 ui.label(w::text(text, sz(&t, 12.5), t.accent));
                 w::progress(ui, t, (pct / 100.0) as f32, 90.0);
+                if let Some(speeds) = download_speeds(app) {
+                    ui.label(w::text(speeds, sz(&t, 12.5), t.text_dim));
+                }
                 if waiting > 0 {
                     ui.label(w::text(t!("+{n} queued", n = waiting), sz(&t, 12.5), t.text_faint));
                 }
@@ -1524,9 +1630,16 @@ pub fn toasts(app: &mut SteamApp, ctx: &egui::Context) {
     let t = app.prefs.theme.clone();
     let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
     let mut open_report: Option<String> = None;
+    static TOAST_REPORT: std::sync::LazyLock<std::sync::Mutex<Option<String>>> = std::sync::LazyLock::new(Default::default);
+    if let Ok(mut pending) = TOAST_REPORT.lock() {
+        if let Some(err) = pending.take() {
+            open_report = Some(err);
+        }
+    }
     if minimized {
         // When the main window is minimized, show active pop-ups in a small
-        // borderless always-on-top window anchored to the bottom-right corner.
+        // borderless always-on-top deferred viewport (an immediate viewport
+        // panics under eframe 0.37 when rendered inside `new_events`, #342).
         let count = app.toasts.len().min(4) as f32;
         let size = vec2(352.0, (count * 76.0).max(76.0));
         let mut builder = egui::ViewportBuilder::default()
@@ -1541,12 +1654,19 @@ pub fn toasts(app: &mut SteamApp, ctx: &egui::Context) {
             builder = builder.with_position(egui::pos2((mon.x - size.x - 16.0).max(0.0), (mon.y - size.y - 56.0).max(0.0)));
         }
         let snapshot = app.toasts.clone();
-        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("steam-toasts-popup"), builder, |ui, _| {
+        let t_popup = t.clone();
+        ctx.show_viewport_deferred(egui::ViewportId::from_hash_of("steam-toasts-popup"), builder, move |ui, _| {
+            let mut report = None;
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
                 ui.with_layout(Layout::bottom_up(Align::Max), |ui| {
-                    draw_toast_cards(ui, &t, &snapshot, &mut open_report);
+                    draw_toast_cards(ui, &t_popup, &snapshot, &mut report);
                 });
             });
+            if let Some(err) = report {
+                if let Ok(mut pending) = TOAST_REPORT.lock() {
+                    *pending = Some(err);
+                }
+            }
         });
     } else {
         let footer = footer_height(&t);
@@ -1575,7 +1695,7 @@ pub fn report_dialog(app: &mut SteamApp, ctx: &egui::Context) {
 
     egui::Area::new(egui::Id::unique("report_backdrop"))
         .fixed_pos(ctx.content_rect().min)
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Middle)
         .show(ctx, |ui| {
             let screen = ctx.content_rect();
             ui.painter().rect_filled(screen, 0.0, egui::Color32::from_black_alpha(150));
@@ -1584,6 +1704,7 @@ pub fn report_dialog(app: &mut SteamApp, ctx: &egui::Context) {
 
     egui::Window::new(t!("Report an issue"))
         .id(egui::Id::unique("report_dialog"))
+        .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
@@ -1868,5 +1989,82 @@ fn look_preview(ui: &Ui, t: &Theme, rect: Rect) {
     for i in 0..5 {
         let x = rect.left() + 10.0 + i as f32 * 49.0;
         p.rect_filled(Rect::from_min_size(egui::pos2(x, card.bottom() + 10.0), vec2(42.0, 56.0)), t.corner_small(), w::mix(t.surface_hover, t.accent, 0.08 * i as f32));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Pos2, pos2};
+
+    /// Which menus show on each frame (60 a second) while the pointer goes to
+    /// each of `path` at its frame. The header: "store" from x = 100 and
+    /// "community" from x = 200, which have menus, then "downloads" from
+    /// x = 300, which has none. Each is 80 wide and 40 high.
+    fn menus(path: &[(usize, Pos2)], frames: usize) -> Vec<Vec<&'static str>> {
+        let egui = egui::Context::default();
+        let theme = ui::themes::default_theme();
+        (0..frames)
+            .map(|frame| {
+                let events = path.iter().filter(|(at, _)| *at == frame).map(|(_, p)| egui::Event::PointerMoved(*p)).collect();
+                let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 400.0))), time: Some(frame as f64 / 60.0), events, ..Default::default() };
+                let mut open = Vec::new();
+                egui
+                    .run_ui(raw, |ui| {
+                        open.clear();
+                        for (i, id) in ["store", "community", "downloads"].into_iter().enumerate() {
+                            let rect = Rect::from_min_size(pos2(100.0 + i as f32 * 100.0, 0.0), vec2(80.0, 40.0));
+                            let tab = ui.interact(rect, egui::Id::unique(("tab", id)), Sense::click_and_drag());
+                            if id != "downloads" && hover_popup(ui, section_menu_id(id), &theme, &tab, |ui| ui.allocate_space(vec2(200.0, 150.0))).is_some() {
+                                open.push(id);
+                            }
+                        }
+                    })
+                    .drop_without_applying_deltas();
+                open
+            })
+            .collect()
+    }
+
+    const STORE: Pos2 = pos2(140.0, 20.0);
+    const COMMUNITY: Pos2 = pos2(240.0, 20.0);
+    const DOWNLOADS: Pos2 = pos2(340.0, 20.0);
+
+    #[test]
+    fn moving_to_the_next_section_replaces_its_menu() {
+        // Also along the very bottom of the header, right above the menu.
+        for y in [20.0, 39.0] {
+            for (from, to, a, b) in [(STORE, COMMUNITY, "store", "community"), (COMMUNITY, STORE, "community", "store")] {
+                let seen = menus(&[(2, pos2(from.x, y)), (30, pos2(to.x, y))], 60);
+                assert_eq!(seen[29], [a]);
+                assert_eq!(seen[59], [b], "{a} to {b} at {y}");
+                assert!(seen.iter().all(|open| open.len() < 2), "never two at once, {a} to {b} at {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_section_without_a_menu_closes_the_open_one() {
+        // Downloads' left end is above Store's menu's right end.
+        let seen = menus(&[(2, STORE), (30, pos2(302.0, 20.0))], 60);
+        assert_eq!(seen[29], ["store"]);
+        assert!(seen[59].is_empty());
+        let seen = menus(&[(2, COMMUNITY), (30, DOWNLOADS)], 60);
+        assert_eq!(seen[29], ["community"]);
+        assert!(seen[59].is_empty());
+    }
+
+    #[test]
+    fn the_pointer_can_reach_the_menu() {
+        // Slowly straight down, resting in the gap under the section.
+        let seen = menus(&[(2, STORE), (30, pos2(140.0, 41.0)), (60, pos2(140.0, 90.0))], 90);
+        assert!(seen[29..].iter().all(|open| open == &["store"]));
+        // Across the corner of the next section, on the way to the menu.
+        let seen = menus(&[(2, STORE), (30, pos2(210.0, 35.0)), (34, pos2(230.0, 90.0))], 90);
+        assert!(seen[29..].iter().all(|open| open == &["store"]));
+        // And away from it all.
+        let seen = menus(&[(2, STORE), (30, pos2(140.0, 90.0)), (60, pos2(700.0, 300.0))], 90);
+        assert_eq!(seen[59], ["store"]);
+        assert!(seen[60].is_empty());
     }
 }

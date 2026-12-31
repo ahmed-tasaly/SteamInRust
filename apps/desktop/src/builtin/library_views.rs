@@ -1270,9 +1270,39 @@ impl Library {
         (!owners.is_empty()).then_some(owners)
     }
 
+    /// All family copies for a non-excluded shared game, including your own if you own it.
+    pub(crate) fn family_all_copies(state: &client::State, id: AppId) -> Option<Vec<model::Persona>> {
+        let shared = state.family.as_ref()?.as_ref().ok()?.family.as_ref()?.shared.iter().find(|a| a.app_id == id)?;
+        if shared.excluded {
+            return None;
+        }
+        let owners: Vec<model::Persona> = shared.owners.iter().map(|&owner| state.persona(owner)).collect();
+        (!owners.is_empty()).then_some(owners)
+    }
+
     /// Shows how many copies of a game are available in your Steam Family and who owns them.
+    /// When multiple family members own it (even if you own the base game yourself),
+    /// lets you choose which copy to borrow (#322, #358).
     fn family_card(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: AppId) {
-        let Some(owners) = Self::family_copies(ctx.state, id) else { return };
+        let Some(all_owners) = Self::family_all_copies(ctx.state, id) else { return };
+        let you_own = all_owners.iter().any(|p| p.steam_id == ctx.state.steam_id);
+        // If you're the only owner in the family, nothing extra to show.
+        if you_own && all_owners.len() < 2 {
+            return;
+        }
+        let owners: Vec<model::Persona> = if you_own {
+            all_owners
+        } else {
+            all_owners.into_iter().filter(|p| p.steam_id != ctx.state.steam_id).collect()
+        };
+        let family_info = ctx
+            .state
+            .family
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .and_then(|s| s.family.as_ref())
+            .and_then(|f| f.shared.iter().find(|a| a.app_id == id).map(|a| (f.id, a.preferred_lender)));
+        let (family_id, preferred) = family_info.unwrap_or((0, None));
         let count = owners.len();
         let heading = if count == 1 {
             t!("1 copy available in your Steam Family").to_string()
@@ -1289,17 +1319,60 @@ impl Library {
             let names = owners.iter().map(|p| p.display_name()).collect::<Vec<_>>().join(", ");
             ui.label(w::body_s(t, t!("Owned by: {names}", names = names), t.text_dim));
             ui.add_space(t.spacing.xs);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(t.spacing.sm, t.spacing.xs);
-                for p in &owners {
-                    let (r, resp) = ui.allocate_exact_size(vec2(t.dense(32.0), t.dense(32.0)), Sense::click());
-                    let color = crate::shell::status_color(t, p);
-                    w::paint_presence_avatar(ui, t, r, &art::avatar(p.avatar_hash.as_deref()), Some(color));
-                    if resp.on_hover_text(p.display_name()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        ctx.navigate("profile", Some(p.steam_id.to_string()));
+            if count > 1 && family_id != 0 {
+                let mut pick_lender = None;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(t.spacing.sm, t.spacing.xs);
+                    for p in &owners {
+                        let is_me = p.steam_id == ctx.state.steam_id;
+                        let is_preferred = preferred == Some(p.steam_id);
+                        let (r, resp) = ui.allocate_exact_size(vec2(t.dense(32.0), t.dense(32.0)), Sense::click());
+                        let color = crate::shell::status_color(t, p);
+                        w::paint_presence_avatar(ui, t, r, &art::avatar(p.avatar_hash.as_deref()), Some(color));
+                        if is_preferred {
+                            ui.painter().rect_stroke(r.expand(2.0), t.corner_small(), egui::Stroke::new(2.0, t.accent), egui::StrokeKind::Outside);
+                        }
+                        if resp.on_hover_text(p.display_name()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            ctx.navigate("profile", Some(p.steam_id.to_string()));
+                        }
+                        let base_name = if is_me { t!("Your copy").to_string() } else { p.display_name().to_string() };
+                        let label = if is_preferred {
+                            format!("{base_name} · {}", t!("Preferred copy"))
+                        } else {
+                            base_name.clone()
+                        };
+                        let kind = if is_preferred { w::Kind::Primary } else { w::Kind::Secondary };
+                        if w::button(ui, t, if is_preferred { Some(icons::CHECK) } else { None }, &label, kind, w::Size::Sm)
+                            .on_hover_text(t!("Use this copy"))
+                            .clicked()
+                            && !is_preferred
+                        {
+                            pick_lender = Some((p.steam_id, base_name));
+                        }
                     }
+                });
+                if let Some((lender, who)) = pick_lender {
+                    ctx.send(client::Command::SetPreferredLender {
+                        family: family_id,
+                        app_id: id,
+                        lender,
+                        language: i18n::language().steam_name().into(),
+                    });
+                    ctx.toast(t!("Switching to {name}'s copy", name = who));
                 }
-            });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(t.spacing.sm, t.spacing.xs);
+                    for p in &owners {
+                        let (r, resp) = ui.allocate_exact_size(vec2(t.dense(32.0), t.dense(32.0)), Sense::click());
+                        let color = crate::shell::status_color(t, p);
+                        w::paint_presence_avatar(ui, t, r, &art::avatar(p.avatar_hash.as_deref()), Some(color));
+                        if resp.on_hover_text(p.display_name()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            ctx.navigate("profile", Some(p.steam_id.to_string()));
+                        }
+                    }
+                });
+            }
         });
     }
 

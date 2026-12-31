@@ -8,6 +8,7 @@ use i18n::t;
 use model::{AppId, InstallState, art};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 use ui::{Theme, icons, widgets as w};
 
 #[path = "downloads_client.rs"]
@@ -46,12 +47,20 @@ impl Default for DownloadSettings {
             schedule_from: 1,
             schedule_to: 7,
             show_bits: false,
-            connections: 16,
+            connections: 32,
             in_place_patching: true,
             update_journal: true,
             dismissed_updates: BTreeSet::new(),
         }
     }
+}
+
+/// Where to scroll once when opening the gear or a Settings search result.
+enum SettingsTarget {
+    Top,
+    Region,
+    Bandwidth,
+    Timer,
 }
 
 pub struct Downloads {
@@ -61,6 +70,9 @@ pub struct Downloads {
     probing: bool,
     region_sent: bool,
     settings: DownloadSettings,
+    // Session-only override. The saved speed and toggle stay untouched.
+    temporary_kbps: u32,
+    limit_until: Option<Instant>,
     /// Last limits sent to the engine.
     sent: Option<(u64, u32)>,
     /// Last [`client::Command::UpdateInPlace`] sent to the engine.
@@ -77,14 +89,16 @@ pub struct Downloads {
     selected: BTreeSet<AppId>,
     /// Finished downloads taken off the list with "Clear Completed".
     cleared: BTreeSet<AppId>,
-    /// The gear was clicked: scroll down to the settings.
-    show_settings: bool,
+    show_settings: Option<SettingsTarget>,
     /// The settings are open instead of the list (Steam-like layout).
     client_settings: bool,
 }
 
 /// How much speed history the graph shows.
 const GRAPH_SECS: f64 = 60.0;
+
+/// The room the three speeds need under a game's name.
+const SPEED_COLUMNS: f32 = 300.0;
 
 /// What a row of the list is.
 enum Kind {
@@ -112,6 +126,8 @@ impl Downloads {
             probing: false,
             region_sent: false,
             settings: Default::default(),
+            temporary_kbps: 5120,
+            limit_until: None,
             sent: None,
             sent_in_place: None,
             sent_hours: None,
@@ -120,7 +136,7 @@ impl Downloads {
             started: None,
             selected: BTreeSet::new(),
             cleared: BTreeSet::new(),
-            show_settings: false,
+            show_settings: None,
             client_settings: false,
         }
     }
@@ -177,8 +193,21 @@ impl Extension for Downloads {
 
     fn on_navigate(&mut self, _page: &str, arg: Option<&str>) {
         // Settings → Downloads opens the settings here.
-        self.client_settings = arg == Some("settings");
-        self.show_settings = self.client_settings;
+        self.show_settings = match arg {
+            Some("settings") => Some(SettingsTarget::Top),
+            Some("region") => Some(SettingsTarget::Region),
+            Some("bandwidth") => Some(SettingsTarget::Bandwidth),
+            Some("timer") => Some(SettingsTarget::Timer),
+            _ => None,
+        };
+        self.client_settings = self.show_settings.is_some();
+    }
+
+    fn tick(&mut self, ctx: &mut Ctx) {
+        // The player may have left Downloads since setting the timer.
+        if self.limit_until.is_some_and(|end| end <= Instant::now()) {
+            self.sync_limits(ctx);
+        }
     }
 
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
@@ -256,10 +285,7 @@ impl Extension for Downloads {
                     small_row(ui, &t, ctx, *id, name, detail, size);
                 }
                 ui.add_space(t.spacing.xl);
-                let r = self.settings_card(ui, &t, ctx);
-                if std::mem::take(&mut self.show_settings) {
-                    ui.scroll_to_rect(r, Some(Align::Min));
-                }
+                self.settings_card(ui, &t, ctx);
             });
         });
     }
@@ -286,6 +312,9 @@ impl Downloads {
     /// Apply settings changed in Big Picture, like this page would.
     pub(crate) fn tv_apply(&mut self, ctx: &Ctx, s: DownloadSettings) {
         let moved = s.region != self.settings.region;
+        if s.limit_bandwidth != self.settings.limit_bandwidth || s.limit_kbps != self.settings.limit_kbps {
+            self.limit_until = None;
+        }
         self.settings = s;
         self.sync_limits(ctx);
         if moved {
@@ -303,8 +332,16 @@ impl Downloads {
         self.regions.iter().flatten().map(|r| (if r.cell_id == 0 { format!("host:{}", r.host) } else { r.cell_id.to_string() }, r.name.clone())).collect()
     }
 
+    fn effective_limit(&mut self, now: Instant) -> u64 {
+        if self.limit_until.is_some_and(|end| now < end) {
+            return self.temporary_kbps.into();
+        }
+        self.limit_until = None;
+        if self.settings.limit_bandwidth { self.settings.limit_kbps.into() } else { 0 }
+    }
+
     fn sync_limits(&mut self, ctx: &Ctx) {
-        let want = (if self.settings.limit_bandwidth { self.settings.limit_kbps as u64 } else { 0 }, self.settings.connections);
+        let want = (self.effective_limit(Instant::now()), self.settings.connections);
         if self.sent != Some(want) {
             ctx.send(client::Command::DownloadLimits { limit_kbps: want.0, concurrency: want.1 });
             self.sent = Some(want);
@@ -344,8 +381,15 @@ impl Downloads {
                 rows.push(Row { id, name: name(id), kind: Kind::Queued { set_aside: state.set_aside.get(&id).copied().filter(|f| *f > 0.0) } });
             }
         }
-        // Games waiting for an update.
-        let mut updates: Vec<&model::InstalledGame> = installed.iter().filter(|g| matches!(g.state, InstallState::UpdateRequired | InstallState::Downloading) && !rows.iter().any(|r| r.id == g.app_id)).collect();
+        // Games waiting for an update (only ones this account owns once the
+        // library has loaded: another account's or Steam Family copy can't
+        // be updated here).
+        let mut updates: Vec<&model::InstalledGame> = installed
+            .iter()
+            .filter(|g| matches!(g.state, InstallState::UpdateRequired | InstallState::Downloading))
+            .filter(|g| state.apps.as_ref().is_none_or(|apps| apps.contains_key(&g.app_id)))
+            .filter(|g| !rows.iter().any(|r| r.id == g.app_id))
+            .collect();
         updates.sort_by_key(|g| g.name.to_lowercase());
         rows.extend(updates.iter().map(|g| Row { id: g.app_id, name: g.name.clone(), kind: Kind::Update { size: g.size_on_disk } }));
         let before = rows.len();
@@ -412,7 +456,7 @@ impl Downloads {
         l.spacing_mut().item_spacing.x = t.spacing.sm + 2.0;
         l.add(egui::Label::new(w::heading_m(t, t!("Download Manager"), t.text)).truncate());
         if w::icon_box(&mut l, t, icons::GEAR, t!("Download settings"), false).clicked() {
-            self.show_settings = true;
+            self.show_settings = Some(SettingsTarget::Top);
         }
         let n = ctx.local.games.len();
         if n > 0 {
@@ -473,8 +517,9 @@ impl Downloads {
         let label = place.map(|p| p.to_string()).unwrap_or_else(|| "0".into());
         ui.painter().text(num.center(), Align2::CENTER_CENTER, label, t.typography.body_m.font(), t.text_dim);
 
-        // Picture and name.
-        let img = Rect::from_min_size(pos2(col.right() + t.spacing.lg + 3.0, inner.top()), vec2((inner.height() * 363.0 / 106.0).round(), inner.height()));
+        // Picture (narrower in a narrow window) and name.
+        let img_w = (inner.height() * 363.0 / 106.0).min(rect.width() * 0.24).round();
+        let img = Rect::from_min_size(pos2(col.right() + t.spacing.lg + 3.0, inner.top()), vec2(img_w, inner.height()));
         w::image_or_title(ui, t, img, &art::header(id), &row.name, t.corner_small());
         let title_x = img.right() + t.spacing.xl - 4.0;
 
@@ -518,23 +563,39 @@ impl Downloads {
             }
             x = cx.left() - t.spacing.lg;
         }
-        let prog_w = 279.0f32.min((x - title_x - 200.0).max(120.0));
+        // A running download has the most to say there: its name gives way first.
+        let name_w = if matches!(row.kind, Kind::Active(_)) { 140.0 } else { 200.0 };
+        let prog_w = 279.0f32.min((x - title_x - name_w).max(120.0));
         let prog = Rect::from_min_max(pos2(x - prog_w, inner.top() + 10.0), pos2(x, inner.bottom() - 10.0));
         self.progress_block(ui, t, prog, row);
         x = prog.left() - t.spacing.xl * 2.0;
 
-        // Speeds and the graph, while there's room for them.
+        // Speeds: beside the progress with the graph while there's room, else
+        // under the name.
         if let Kind::Active(d) = &row.kind {
-            let peak = self.history.iter().map(|s| s.1).max().unwrap_or(0).max(d.speed);
-            let speeds = [(t!("Current"), self.rate(if d.paused { 0 } else { d.speed })), (t!("Peak"), self.rate(peak)), (t!("Disk"), format!("{}/s", ui::bytes(if d.paused { 0 } else { d.disk_speed })))];
+            let speeds = self.speeds(d);
             let col_w = 120.0;
             let speeds_left = x - col_w * 3.0;
-            if speeds_left > title_x + 160.0 {
+            let beside = speeds_left > title_x + 160.0;
+            let room = x - title_x;
+            if beside || room >= SPEED_COLUMNS {
+                // Under the name they sit a little closer.
+                let (left, top, col_w, line) = if beside { (speeds_left, inner.center().y - 20.0, col_w, 24.0) } else { (title_x, inner.bottom() - 44.0, col_w.min(room / 3.0), 20.0) };
                 for (i, (label, value)) in speeds.iter().enumerate() {
-                    let at = pos2(speeds_left + col_w * i as f32, inner.center().y - 20.0);
+                    let at = pos2(left + col_w * i as f32, top);
                     ui.painter().text(at, Align2::LEFT_TOP, label.to_uppercase(), t.typography.body_s.font(), t.text_dim);
-                    ui.painter().text(at + vec2(0.0, 24.0), Align2::LEFT_TOP, value, t.typography.body_m.font(), t.text);
+                    ui.painter().text(at + vec2(0.0, line), Align2::LEFT_TOP, value, t.typography.body_m.font(), t.text);
                 }
+            } else {
+                // A narrow window: only the current speeds, one over the
+                // other, with the icons the sizes have.
+                for (i, (icon, value)) in [(icons::DOWNLOAD, &speeds[0].1), (icons::DRIVES, &speeds[2].1)].into_iter().enumerate() {
+                    let y = inner.bottom() - 34.0 + 22.0 * i as f32;
+                    w::icon_centered(ui.painter(), pos2(title_x + 8.0, y), icon, 16.0, t.text_dim);
+                    ui.painter().text(pos2(title_x + 22.0, y), Align2::LEFT_CENTER, value, t.typography.body_m.font(), t.text);
+                }
+            }
+            if beside {
                 let graph = Rect::from_min_max(pos2(speeds_left - 63.0 - 98.0, inner.top() + 11.0), pos2(speeds_left - 63.0, inner.bottom() - 11.0));
                 if graph.left() > title_x + 200.0 && !d.paused {
                     self.graph(ui, t, graph);
@@ -782,6 +843,14 @@ impl Downloads {
         ctx.state.downloads.values().filter(|d| !d.paused && !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
     }
 
+    /// A download's network speed now, its peak over the last minute and how
+    /// fast it writes to disk: labels and values.
+    fn speeds(&self, d: &model::DownloadStatus) -> [(&'static str, String); 3] {
+        let (net, disk) = if d.paused { (0, 0) } else { (d.speed, d.disk_speed) };
+        let peak = self.history.iter().map(|s| s.1).max().unwrap_or(0).max(d.speed);
+        [(t!("Current"), self.rate(net)), (t!("Peak"), self.rate(peak)), (t!("Disk"), format!("{}/s", ui::bytes(disk)))]
+    }
+
     /// Note the current speed for the graph.
     fn sample(&mut self, ctx: &Ctx) {
         let started = *self.started.get_or_insert_with(std::time::Instant::now);
@@ -796,8 +865,8 @@ impl Downloads {
         }
     }
 
-    /// The download settings; returns where they are (for the gear).
-    fn settings_card(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) -> Rect {
+    fn settings_card(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+        let target = self.show_settings.take();
         if !self.region_sent && ctx.state.steam_id != 0 {
             self.region_sent = true;
             ctx.send(region_command(&self.settings.region));
@@ -807,6 +876,9 @@ impl Downloads {
             ctx.send(client::Command::ProbeRegions);
         }
         let title = ui.label(w::heading_s(t, t!("Download settings"), t.text)).rect;
+        if matches!(target, Some(SettingsTarget::Top)) {
+            ui.scroll_to_rect(title, Some(Align::Min));
+        }
         ui.add_space(t.spacing.sm);
         // Master auto-update switch, like Steam's.
         {
@@ -826,6 +898,9 @@ impl Downloads {
             *self.flags.lock().unwrap() = f;
         }
         ui.add_space(t.spacing.sm + 2.0);
+        if matches!(target, Some(SettingsTarget::Region)) {
+            ui.scroll_to_cursor(Some(Align::Center));
+        }
         self.region_card(ui, t, ctx);
         ui.add_space(t.spacing.sm + 2.0);
         w::card(t).show(ui, |ui| {
@@ -836,11 +911,43 @@ impl Downloads {
             ui.add_enabled_ui(s.in_place_patching, |ui| switch_row(ui, t, t!("Keep the old version until an update is complete"), t!("Saves the replaced parts meanwhile, so cancelling an update brings the old version back. Off: takes less space, but an update you cancel halfway has to finish before you can play."), &mut s.update_journal));
         });
         ui.add_space(t.spacing.sm + 2.0);
+        let timer = w::card(t).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(w::body_l(t, t!("Temporary speed limit"), t.text));
+            ui.label(w::body_s(t, t!("Your usual bandwidth setting resumes when the timer ends or you restart SteamInRust."), t.text_dim));
+            ui.horizontal_wrapped(|ui| {
+                if let Some(end) = self.limit_until {
+                    let left = end.saturating_duration_since(Instant::now());
+                    let minutes = left.as_millis().div_ceil(60_000);
+                    ui.label(w::body_m(t, t!("{rate} KB/s · {minutes} min left", rate = self.temporary_kbps, minutes = minutes), t.text));
+                    ui.ctx().request_repaint_after(left.min(Duration::from_secs(60)));
+                    if w::button(ui, t, None, t!("Restore now"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                        self.limit_until = None;
+                    }
+                } else {
+                    ui.add(egui::Slider::new(&mut self.temporary_kbps, 256..=100_000).logarithmic(true).suffix(" KB/s"));
+                    for (minutes, label) in [(15, t!("15 min")), (30, t!("30 min")), (60, t!("1 hour"))] {
+                        if w::button(ui, t, None, label, w::Kind::Secondary, w::Size::Sm).clicked() {
+                            let duration = Duration::from_secs(minutes * 60);
+                            self.limit_until = Some(Instant::now() + duration);
+                            ui.ctx().request_repaint_after(duration);
+                        }
+                    }
+                }
+            });
+        });
+        if matches!(target, Some(SettingsTarget::Timer)) {
+            ui.scroll_to_rect(timer.response.rect, Some(Align::Center));
+        }
+        ui.add_space(t.spacing.sm + 2.0);
         let s = &mut self.settings;
         w::card(t).show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::Grid::new("dl-settings").num_columns(2).spacing(vec2(t.spacing.xl + t.spacing.sm, t.spacing.md + 2.0)).show(ui, |ui| {
-                ui.label(w::body_m(t, t!("Limit bandwidth"), t.text));
+                let bandwidth = ui.label(w::body_m(t, t!("Limit bandwidth"), t.text));
+                if matches!(target, Some(SettingsTarget::Bandwidth)) {
+                    bandwidth.scroll_to_me(Some(Align::Center));
+                }
                 ui.horizontal(|ui| {
                     w::toggle(ui, t, &mut s.limit_bandwidth);
                     ui.add_enabled(s.limit_bandwidth, egui::Slider::new(&mut s.limit_kbps, 256..=100_000).logarithmic(true).suffix(" KB/s"));
@@ -873,7 +980,7 @@ impl Downloads {
             ui.add_space(t.spacing.sm - 2.0);
             ui.label(w::body_s(t, t!("SteamInRust measures Steam's content servers and uses the fastest one, reuses unchanged parts of games when updating, and checks every piece as it arrives."), t.text_faint));
         });
-        title
+        self.sync_limits(ctx);
     }
 }
 
@@ -1037,6 +1144,61 @@ fn switch_row(ui: &mut Ui, t: &Theme, title: &str, about: &str, on: &mut bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speeds_are_the_network_now_its_peak_and_the_disk() {
+        let mut page = Downloads::new(Default::default());
+        page.history.push_back((0.0, 5 << 20, 0));
+        let mut d = model::DownloadStatus { speed: 3 << 20, disk_speed: 80 << 20, ..Default::default() };
+        let values = |page: &Downloads, d: &_| page.speeds(d).map(|s| s.1);
+        assert_eq!(values(&page, &d), ["3.0 MB/s", "5.0 MB/s", "80.0 MB/s"]);
+        // Bits are for the network only, like Steam.
+        page.settings.show_bits = true;
+        assert_eq!(values(&page, &d), ["25.2 Mbps", "41.9 Mbps", "80.0 MB/s"]);
+        page.settings.show_bits = false;
+        d.paused = true;
+        assert_eq!(values(&page, &d), ["0 B/s", "5.0 MB/s", "0 B/s"]);
+    }
+
+    #[test]
+    fn direct_links_open_download_settings_in_either_layout() {
+        let mut d = Downloads::new(Default::default());
+        d.on_navigate("downloads", Some("timer"));
+        assert!(d.client_settings && matches!(d.show_settings, Some(SettingsTarget::Timer)));
+        d.on_navigate("downloads", Some("bandwidth"));
+        assert!(d.client_settings && matches!(d.show_settings, Some(SettingsTarget::Bandwidth)));
+        d.on_navigate("downloads", None);
+        assert!(!d.client_settings && d.show_settings.is_none());
+    }
+
+    #[test]
+    fn temporary_limit_expires_without_changing_saved_settings() {
+        let mut d = Downloads::new(Default::default());
+        let now = Instant::now();
+        let end = now + Duration::from_secs(900);
+        for enabled in [false, true] {
+            d.settings.limit_bandwidth = enabled;
+            let saved = d.save();
+            d.limit_until = Some(end);
+            assert_eq!(d.effective_limit(end - Duration::from_millis(1)), 5120);
+            assert_eq!(d.save(), saved);
+            assert_eq!(d.effective_limit(end), if enabled { 10_000 } else { 0 });
+            assert_eq!(d.limit_until, None);
+            assert_eq!(d.save(), saved);
+        }
+    }
+
+    #[test]
+    fn restoring_early_uses_the_current_preference() {
+        let mut d = Downloads::new(Default::default());
+        let now = Instant::now();
+        d.limit_until = Some(now + Duration::from_secs(3600));
+        d.settings.limit_bandwidth = true;
+        d.settings.limit_kbps = 8192;
+        assert_eq!(d.effective_limit(now), 5120);
+        d.limit_until = None;
+        assert_eq!(d.effective_limit(now), 8192);
+    }
 
     #[test]
     fn dismissed_entries_stay_hidden_after_reload_and_do_not_change_queue() {

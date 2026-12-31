@@ -38,6 +38,45 @@ enum GameSort {
     Name,
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+struct GameFilters {
+    common: bool,
+    installed: bool,
+    online_coop: bool,
+    multiplayer: bool,
+}
+
+impl GameFilters {
+    // Only the local library has category metadata. Missing tags don't establish support.
+    fn matches(self, app: Option<&model::OwnedApp>, installed: bool) -> bool {
+        let categories = app.map(|a| a.categories.as_slice()).unwrap_or_default();
+        (!self.common || app.is_some())
+            && (!self.installed || installed)
+            && (!self.online_coop || categories.contains(&38))
+            && (!self.multiplayer || [1, 36, 37, 27, 20, 24, 38].iter().any(|c| categories.contains(c)))
+    }
+
+    fn controls(&mut self, ui: &mut Ui, t: &Theme) -> bool {
+        let before = *self;
+        ui.horizontal_wrapped(|ui| {
+            for (on, label) in [
+                (&mut self.common, t!("Games in common")),
+                (&mut self.installed, t!("Installed here")),
+                (&mut self.online_coop, t!("Online co-op")),
+                (&mut self.multiplayer, t!("Multiplayer")),
+            ] {
+                if w::chip(ui, t, label, *on).clicked() {
+                    *on = !*on;
+                }
+            }
+        });
+        if self.online_coop || self.multiplayer {
+            ui.label(w::body_s(t, t!("Game modes are shown for titles with details in your library."), t.text_dim));
+        }
+        before != *self
+    }
+}
+
 /// Games per page on a profile's games list.
 const GAMES_PER_PAGE: usize = 10;
 
@@ -50,6 +89,7 @@ pub struct Profile {
     sub: Sub,
     games_search: String,
     games_sort: GameSort,
+    games_filters: GameFilters,
     games_page: usize,
     showcase_requested: HashSet<SteamId>,
     comments_requested: HashSet<SteamId>,
@@ -153,12 +193,17 @@ impl Extension for Profile {
             // changed the wall's visibility or who can post since last time.
             self.comments_requested.clear();
         }
+        if self.sub == Sub::Groups {
+            // Allow retrying groups if a previous fetch failed.
+            self.lists_requested.retain(|(_, kind)| *kind != "groups");
+        }
         self.badge_open = None;
         // "<id>/badges/<app>": that game's badge.
         if let (Some(id), Some(app)) = (self.viewing, parts.next().and_then(|a| a.parse::<u32>().ok())) {
             self.badge_open = Some(format!("https://steamcommunity.com/profiles/{id}/gamecards/{app}/"));
         }
         self.games_search.clear();
+        self.games_filters = GameFilters::default();
         self.games_page = 0;
         self.list_search.clear();
         self.list_page = 0;
@@ -238,6 +283,63 @@ pub(super) enum Sub {
     /// Your wishlist, and someone's inventory, inside the profile.
     Wishlist,
     Inventory,
+}
+
+/// Show a profile summary preserving BBCode markup while rendering Steam
+/// `:emoticon:` / `ːemoticonː` codes inline (#304).
+pub(super) fn summary_with_emoticons(ui: &mut Ui, t: &Theme, text: &str, size: f32, color: egui::Color32) -> egui::Response {
+    let parts = model::chat::rich(text);
+    if !parts.iter().any(|p| matches!(p, model::chat::Part::Emoticon(_))) {
+        return w::markup_label(ui, text, size, color);
+    }
+    let emote_size = (size * 1.25).round();
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        let mut line: Vec<model::chat::Part> = Vec::new();
+        let flush = |ui: &mut Ui, segs: &mut Vec<model::chat::Part>| {
+            if segs.is_empty() {
+                return;
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                for p in segs.drain(..) {
+                    match p {
+                        model::chat::Part::Emoticon(name) => {
+                            super::emoticons::inline(ui, t, &name, emote_size, false);
+                        }
+                        model::chat::Part::Text(s) => {
+                            ui.add(egui::Label::new(w::text(s, size, color)).wrap());
+                        }
+                        model::chat::Part::Link { url, text } => {
+                            let r = ui.add(egui::Label::new(w::text(text, size, t.accent)).sense(Sense::click()));
+                            if r.on_hover_text(&url).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                crate::links::open_http(&url);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        };
+        for part in parts {
+            match part {
+                model::chat::Part::Text(s) => {
+                    let mut chunks = s.split('\n').peekable();
+                    while let Some(c) = chunks.next() {
+                        if !c.is_empty() {
+                            line.push(model::chat::Part::Text(c.to_string()));
+                        }
+                        if chunks.peek().is_some() {
+                            flush(ui, &mut line);
+                        }
+                    }
+                }
+                other => line.push(other),
+            }
+        }
+        flush(ui, &mut line);
+    })
+    .response
 }
 
 /// Which link a kind of files is.
@@ -506,14 +608,24 @@ fn header(ui: &mut Ui, t: &Theme, d: &FrameData, here: Here, side: f32, go: &mut
                 }
                 if let Some(i) = &d.info {
                     let sub: Vec<&str> = [i.real_name.as_str(), i.location.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
-                    if !sub.is_empty() {
-                        ui.label(w::body_m(t, sub.join("  ·  "), t.text_dim));
+                    if !sub.is_empty() || i.country_code.is_some() {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = t.spacing.xs;
+                            if let Some(cc) = i.country_code.as_deref() {
+                                let url = format!("https://community.fastly.steamstatic.com/public/images/countryflags/{cc}.gif");
+                                let (fr, _) = ui.allocate_exact_size(vec2(16.0, 11.0), Sense::hover());
+                                w::paint_cover(ui, fr, &url, CornerRadius::ZERO);
+                            }
+                            if !sub.is_empty() {
+                                ui.label(w::body_m(t, sub.join("  ·  "), t.text_dim));
+                            }
+                        });
                     }
                 }
                 ui.add_space(t.spacing.md);
                 match d.info.as_ref().map(|i| i.summary.trim().to_string()) {
                     Some(s) if !s.is_empty() => {
-                        w::markup_label(ui, &s, t.typography.body_l.size, t.text);
+                        summary_with_emoticons(ui, t, &s, t.typography.body_l.size, t.text);
                     }
                     Some(_) => {
                         ui.label(w::body_m(t, t!("No profile summary yet."), t.text_faint));
@@ -833,24 +945,25 @@ impl Profile {
     }
 
     /// The games someone has (or this PC's history for you).
-    fn player_games(ctx: &Ctx, id: SteamId) -> Option<Result<Vec<model::PlayerGame>, String>> {
-        let mut r = ctx.state.player_games.get(&id).cloned()?;
-        if let Ok(games) = &mut r {
-            if games.is_empty() && id == ctx.state.steam_id {
-                *games = ctx
-                    .local
-                    .games
-                    .iter()
-                    .map(|g| model::PlayerGame { app_id: g.app_id, name: g.name.clone(), playtime_minutes: g.playtime_minutes.unwrap_or(0), playtime_2weeks: 0, last_played: g.last_played, icon: None })
-                    .collect();
+    fn player_games<'a>(ctx: &Ctx<'a>, id: SteamId) -> Option<Result<std::borrow::Cow<'a, [model::PlayerGame]>, String>> {
+        use std::borrow::Cow;
+        Some(match ctx.state.player_games.get(&id)? {
+            Ok(games) if games.is_empty() && id == ctx.state.steam_id => {
+                let games = ctx.local.games.iter().map(|g| model::PlayerGame {
+                    app_id: g.app_id, name: g.name.clone(), playtime_minutes: g.playtime_minutes.unwrap_or(0),
+                    playtime_2weeks: 0, last_played: g.last_played, icon: None,
+                }).collect();
+                Ok(Cow::Owned(games))
             }
-        }
-        Some(r)
+            Ok(games) => Ok(Cow::Borrowed(games)),
+            Err(e) => Err(e.clone()),
+        })
     }
 
     /// Counts and the most played games (Figma "Game Collector").
     fn collection(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, d: &FrameData) {
-        let Some(Ok(mut games)) = Self::player_games(ctx, d.id) else { return };
+        let Some(Ok(games)) = Self::player_games(ctx, d.id) else { return };
+        let mut games: Vec<_> = games.iter().collect();
         if games.is_empty() {
             return;
         }
@@ -929,7 +1042,8 @@ impl Profile {
             section(ui, t, t!("Recent Activity"), "", |ui| loading_rows(ui, t, 3, t.dense(94.0)));
             return;
         };
-        let Ok(mut games) = result else { return };
+        let Ok(games) = result else { return };
+        let mut games: Vec<_> = games.iter().collect();
         let recent_minutes: u64 = games.iter().map(|g| g.playtime_2weeks).sum();
         games.sort_by_key(|g| std::cmp::Reverse((g.playtime_2weeks, g.last_played)));
         let note = t!("{hours} hours past 2 weeks", hours = format!("{:.1}", recent_minutes as f64 / 60.0));
@@ -953,48 +1067,120 @@ impl Profile {
         }
     }
 
-    /// A few items from the Steam inventory, like Steam's item showcase.
+    /// Render only the showcases the user actually enabled on Steam (#353),
+    /// instead of fabricating an "Item showcase" from arbitrary inventory items.
     fn showcase(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId) {
-        if self.showcase_requested.insert(id) {
-            ctx.send(Command::LoadInventory { steam_id: id, app_id: 753, context_id: 6, language: i18n::language().steam_name().into() });
-        }
-        let Some(inv) = ctx.state.inventories.get(&(id, 753, 6)) else { return };
-        if inv.items.is_empty() || inv.error.is_some() {
+        let Some(info) = ctx.state.profiles.get(&id).cloned() else { return };
+        if !info.customizations_loaded || info.customizations.is_empty() {
             return;
         }
-        // Prefer backgrounds and emoticons, then anything colorful.
-        let mut items: Vec<model::InventoryItem> = inv.items.clone();
-        items.sort_by_key(|i| std::cmp::Reverse((i.kind.to_lowercase().contains("background") as u8, i.marketable as u8)));
-        let mut go = false;
-        section(ui, t, t!("Item showcase"), "", |ui| {
-            inset(ui, t, |ui| {
-                let size = t.dense(84.0);
-                let gap = t.spacing.sm;
-                let cols = (((ui.available_width() + gap) / (size + gap)).floor() as usize).max(1);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for item in items.iter().take(cols) {
-                        let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
-                        ui.painter().rect_filled(r, t.corner_small(), t.raised);
-                        if !w::paint_contain(ui, r.shrink(6.0), &art::econ(&item.icon, 192), Align2::CENTER_CENTER) {
-                            w::skeleton(ui, t, r.shrink(6.0), t.corner_small());
-                        }
-                        if let Some(c) = crate::builtin::inventory::rarity_color(item) {
-                            let bar = Rect::from_min_max(pos2(r.left() + 8.0, r.bottom() - 5.0), pos2(r.right() - 8.0, r.bottom() - 2.5));
-                            ui.painter().rect_filled(bar, CornerRadius::same(2), c);
-                        }
-                        if resp.on_hover_text(format!("{}\n{}", item.name, item.kind)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            go = true;
+        for sc in &info.customizations {
+            match sc.customization_type {
+                // CustomText (8)
+                8 => {
+                    if let Some(slot) = sc.slots.first() {
+                        let title = if slot.title.trim().is_empty() { t!("Custom Info Box") } else { slot.title.as_str() };
+                        section(ui, t, title, "", |ui| {
+                            if !slot.notes.trim().is_empty() {
+                                summary_with_emoticons(ui, t, &slot.notes, t.typography.body_m.size, t.text);
+                            }
+                        });
+                    }
+                }
+                // FavoriteGame (6)
+                6 => {
+                    if let Some(slot) = sc.slots.first().filter(|s| s.app_id != 0) {
+                        let app = slot.app_id;
+                        let name = ctx.state.app_name(app).map(String::from).unwrap_or_else(|| format!("App {app}"));
+                        let mut open = false;
+                        section(ui, t, t!("Favorite Game"), "", |ui| {
+                            inset(ui, t, |ui| {
+                                ui.horizontal(|ui| {
+                                    let (r, resp) = ui.allocate_exact_size(vec2(t.dense(184.0), t.dense(69.0)), Sense::click());
+                                    if !w::paint_cover(ui, r, &art::header(app), t.corner_small()) {
+                                        w::skeleton(ui, t, r, t.corner_small());
+                                    }
+                                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                        open = true;
+                                    }
+                                    ui.add_space(t.spacing.sm);
+                                    ui.vertical(|ui| {
+                                        if ui.link(w::heading_s(t, &name, t.text)).clicked() {
+                                            open = true;
+                                        }
+                                        if !slot.notes.trim().is_empty() {
+                                            ui.label(w::body_s(t, &slot.notes, t.text_dim));
+                                        }
+                                    });
+                                });
+                            });
+                        });
+                        if open {
+                            ctx.act(crate::shell::game_page(ctx.state, app));
                         }
                     }
-                });
-            });
-            if ui.link(w::body_m(t, t!("Open inventory"), t.accent)).clicked() {
-                ctx.navigate("profile", Some(format!("{id}/inventory")));
+                }
+                // ItemShowcase (3) or TradeShowcase (4): show only the real slotted items.
+                3 | 4 => {
+                    let wanted: Vec<(model::AppId, u64, u64)> = sc
+                        .slots
+                        .iter()
+                        .filter(|s| s.app_id != 0 && s.item_asset_id != 0)
+                        .map(|s| (s.app_id, s.item_context_id, s.item_asset_id))
+                        .collect();
+                    if wanted.is_empty() {
+                        continue;
+                    }
+                    let mut pairs: Vec<(model::AppId, u64)> = wanted.iter().map(|&(a, c, _)| (a, c)).collect();
+                    pairs.sort_unstable();
+                    pairs.dedup();
+                    let mut found: Vec<(model::AppId, model::InventoryItem)> = Vec::new();
+                    for (app, context) in pairs {
+                        if ctx.state.inventories.get(&(id, app, context)).is_none() && self.showcase_requested.insert(id ^ ((app as u64) << 16) ^ context) {
+                            ctx.send(Command::LoadInventory { steam_id: id, app_id: app, context_id: context, language: i18n::language().steam_name().into() });
+                        }
+                        if let Some(inv) = ctx.state.inventories.get(&(id, app, context)) {
+                            for &(_, _, asset) in wanted.iter().filter(|&&(a, c, _)| a == app && c == context) {
+                                if let Some(item) = inv.items.iter().find(|it| it.asset_id == asset) {
+                                    found.push((app, item.clone()));
+                                }
+                            }
+                        }
+                    }
+                    if found.is_empty() {
+                        continue;
+                    }
+                    let heading = if sc.customization_type == 4 { t!("Items Up for Trade") } else { t!("Item showcase") };
+                    let mut go = None;
+                    section(ui, t, heading, "", |ui| {
+                        inset(ui, t, |ui| {
+                            let size = t.dense(84.0);
+                            let gap = t.spacing.sm;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(gap, gap);
+                                for (app, item) in &found {
+                                    let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+                                    ui.painter().rect_filled(r, t.corner_small(), t.raised);
+                                    if !w::paint_contain(ui, r.shrink(6.0), &art::econ(&item.icon, 192), Align2::CENTER_CENTER) {
+                                        w::skeleton(ui, t, r.shrink(6.0), t.corner_small());
+                                    }
+                                    if let Some(c) = crate::builtin::inventory::rarity_color(item) {
+                                        let bar = Rect::from_min_max(pos2(r.left() + 8.0, r.bottom() - 5.0), pos2(r.right() - 8.0, r.bottom() - 2.5));
+                                        ui.painter().rect_filled(bar, CornerRadius::same(2), c);
+                                    }
+                                    if resp.on_hover_text(format!("{}\n{}", item.name, item.kind)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                        go = Some(*app);
+                                    }
+                                }
+                            });
+                        });
+                    });
+                    if let Some(app) = go {
+                        ctx.navigate("inventory", Some(format!("{id}/{app}")));
+                    }
+                }
+                _ => {}
             }
-        });
-        if go {
-            ctx.navigate("inventory", Some(format!("{id}/753")));
         }
     }
 
@@ -1147,15 +1333,6 @@ impl Profile {
         if !d.mine && shared > 0 {
             note = format!("{note} · {}", t!("{n} in common with you", n = shared));
         }
-        let q = self.games_search.trim().to_lowercase();
-        let mut list: Vec<_> = games.iter().filter(|g| q.is_empty() || g.name.to_lowercase().contains(&q)).cloned().collect();
-        match self.games_sort {
-            GameSort::Recent => list.sort_by_key(|g| std::cmp::Reverse(g.last_played.unwrap_or(0))),
-            GameSort::Playtime => list.sort_by_key(|g| std::cmp::Reverse(g.playtime_minutes)),
-            GameSort::Name => list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
-        }
-        let pages = list.len().div_ceil(GAMES_PER_PAGE).max(1);
-        self.games_page = self.games_page.min(pages - 1);
         let mut open = None;
         section(ui, t, "", &note, |ui| {
             // The tabs strip: sorting on the left, search on the right.
@@ -1179,6 +1356,31 @@ impl Profile {
                     }
                 });
             });
+            if !d.mine && self.games_filters.controls(ui, t) {
+                self.games_page = 0;
+            }
+            let filters = if d.mine { GameFilters::default() } else { self.games_filters };
+            let installed = filters.installed.then(|| {
+                ctx.local.games.iter()
+                    .filter(|g| matches!(g.state, model::InstallState::Installed | model::InstallState::UpdateRequired))
+                    .map(|g| g.app_id)
+                    .collect::<HashSet<_>>()
+            });
+            let q = self.games_search.trim().to_lowercase();
+            let mut list: Vec<_> = games.iter().filter(|g| {
+                (q.is_empty() || g.name.to_lowercase().contains(&q))
+                    && (filters == GameFilters::default() || filters.matches(
+                        ctx.state.apps.as_ref().and_then(|apps| apps.get(&g.app_id)),
+                        installed.as_ref().is_some_and(|ids| ids.contains(&g.app_id)),
+                    ))
+            }).collect();
+            match self.games_sort {
+                GameSort::Recent => list.sort_by_key(|g| std::cmp::Reverse(g.last_played.unwrap_or(0))),
+                GameSort::Playtime => list.sort_by_key(|g| std::cmp::Reverse(g.playtime_minutes)),
+                GameSort::Name => list.sort_by_cached_key(|g| g.name.to_lowercase()),
+            }
+            let pages = list.len().div_ceil(GAMES_PER_PAGE).max(1);
+            self.games_page = self.games_page.min(pages - 1);
             if list.is_empty() {
                 ui.label(w::body_m(t, t!("No games match your search."), t.text_faint));
             }
@@ -1510,6 +1712,40 @@ pub(crate) fn paint_profile_background(ui: &Ui, t: &Theme, rect: Rect, still: Op
 #[cfg(test)]
 mod tests {
     use extensions::Extension;
+
+    #[test]
+    fn game_filters_combine_and_require_known_categories() {
+        let mut f = super::GameFilters::default();
+        assert!(f.matches(None, false));
+        f.installed = true;
+        assert!(f.matches(None, true));
+        f.common = true;
+        assert!(!f.matches(None, true));
+        let mut game = model::OwnedApp::default();
+        assert!(f.matches(Some(&game), true));
+        assert!(!f.matches(Some(&game), false));
+        f.multiplayer = true;
+        assert!(!f.matches(Some(&game), true));
+        game.categories = vec![36];
+        assert!(f.matches(Some(&game), true));
+        f.online_coop = true;
+        assert!(!f.matches(Some(&game), true));
+        game.categories = vec![38];
+        assert!(f.matches(Some(&game), true));
+        assert!(!f.matches(None, true));
+    }
+
+    #[test]
+    fn switching_profiles_resets_game_filters_and_pagination() {
+        let mut p = super::Profile::default();
+        p.games_filters.common = true;
+        p.games_page = 7;
+        p.games_search = "example".into();
+        p.on_navigate("profile", Some("42/games"));
+        assert!(p.games_filters == super::GameFilters::default());
+        assert!(p.games_search.is_empty());
+        assert_eq!(p.games_page, 0);
+    }
 
     /// The top bar's name menu opens your own parts with no id.
     #[test]

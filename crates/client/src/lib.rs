@@ -43,6 +43,12 @@ pub mod game_servers;
 mod gameserver;
 mod input_config;
 pub mod account;
+
+/// `host:port` of the configured HTTP proxy (`STEAMINRUST_PROXY` or the
+/// Windows system HTTP proxy), if any.
+pub fn system_proxy() -> Option<String> {
+    net::connection::proxy()
+}
 mod notify;
 pub mod offline;
 pub mod support;
@@ -87,8 +93,6 @@ pub enum Command {
     SubmitCode(String),
     /// Give up on the login in progress.
     CancelLogin,
-    /// Remove a saved login from this machine.
-    ForgetAccount { account: String },
     SetPersonaState(PersonaState),
     /// Start an installed game from its folder.
     Launch { app_id: AppId, install_dir: PathBuf, args: LaunchArgs },
@@ -246,6 +250,8 @@ pub enum Command {
     /// Invite, cancel, accept, decline, remove or leave. Changes the real
     /// account: send it only after the person confirmed.
     FamilyAction { action: model::FamilyAction, language: String },
+    /// Choose which Steam Family member's copy to borrow for a shared game (#322).
+    SetPreferredLender { family: u64, app_id: AppId, lender: SteamId, language: String },
     CancelListing { listing_id: u64 },
     CancelBuyOrder { order_id: u64 },
     /// Buying on the Market, gems, booster packs and pending gifts.
@@ -404,7 +410,6 @@ impl std::fmt::Debug for Command {
             Command::GoOffline => f.write_str("GoOffline"),
             Command::SubmitCode(_) => f.debug_tuple("SubmitCode").field(&"[REDACTED]").finish(),
             Command::CancelLogin => f.write_str("CancelLogin"),
-            Command::ForgetAccount { account } => f.debug_struct("ForgetAccount").field("account", account).finish(),
             Command::SetPersonaState(s) => f.debug_tuple("SetPersonaState").field(s).finish(),
             Command::Launch { app_id, install_dir, args } => f.debug_struct("Launch").field("app_id", app_id).field("install_dir", install_dir).field("args", args).finish(),
             Command::LaunchWithoutCloud { app_id, install_dir, args } => f.debug_struct("LaunchWithoutCloud").field("app_id", app_id).field("install_dir", install_dir).field("args", args).finish(),
@@ -477,6 +482,7 @@ impl std::fmt::Debug for Command {
             Command::LoadLicenses { language } => f.debug_struct("LoadLicenses").field("language", language).finish(),
             Command::LoadFamily { language } => f.debug_struct("LoadFamily").field("language", language).finish(),
             Command::FamilyAction { action, language } => f.debug_struct("FamilyAction").field("action", action).field("language", language).finish(),
+            Command::SetPreferredLender { family, app_id, lender, language } => f.debug_struct("SetPreferredLender").field("family", family).field("app_id", app_id).field("lender", lender).field("language", language).finish(),
             Command::CancelListing { listing_id } => f.debug_struct("CancelListing").field("listing_id", listing_id).finish(),
             Command::CancelBuyOrder { order_id } => f.debug_struct("CancelBuyOrder").field("order_id", order_id).finish(),
             Command::Economy(r) => f.debug_tuple("Economy").field(r).finish(),
@@ -783,6 +789,9 @@ pub enum Event {
     /// A message the client doesn't handle yet; useful for extension authors.
     Unhandled { emsg: u32, name: String },
     LoggedOut { reason: String },
+    /// An account was removed from this PC ([`Client::forget_account`]), but
+    /// Steam couldn't be told to cancel its sign-in.
+    SignInNotCancelled { account: String },
     Error(String),
     /// Answer to a [`Command::Hub`] request.
     Hub(hub::Response),
@@ -827,6 +836,8 @@ pub type Sink = Arc<dyn Fn(Event) + Send + Sync>;
 #[derive(Clone)]
 pub struct Client {
     tx: mpsc::UnboundedSender<Command>,
+    rt: tokio::runtime::Handle,
+    sink: Sink,
 }
 
 impl Client {
@@ -834,8 +845,26 @@ impl Client {
     /// background thread.
     pub fn spawn(rt: &tokio::runtime::Handle, sink: Sink) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
-        rt.spawn(session::run(rx, sink));
-        Self { tx }
+        rt.spawn(session::run(rx, sink.clone()));
+        Self { tx, rt: rt.clone(), sink }
+    }
+
+    /// Remove a saved account from this PC now, and cancel its sign-in at
+    /// Steam in the background, so a copy of the token is no use to anyone.
+    /// Sends [`Event::SignInNotCancelled`] if that fails. Not a [`Command`],
+    /// because those wait while a sign-in is in progress.
+    pub fn forget_account(&self, account: &str) {
+        let saved = store::credentials(account);
+        store::remove(account);
+        let Some(saved) = saved.filter(|a| !a.refresh_token.is_empty()) else { return };
+        let sink = self.sink.clone();
+        self.rt.spawn(async move {
+            let account = saved.account_name.clone();
+            match session::cancel_sign_in(saved).await {
+                Ok(()) => tracing::info!("the removed sign-in of {account} was cancelled at Steam"),
+                Err(_) => sink(Event::SignInNotCancelled { account }),
+            }
+        });
     }
 
     pub fn send(&self, cmd: Command) {

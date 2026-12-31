@@ -34,7 +34,7 @@ Steam's website" still works; it just isn't native yet.
 | Password with Steam Guard (email code, mobile code, approve on the phone) | Done |
 | QR code from the Steam Mobile app | Done |
 | Remember me, several saved accounts, switch account, ask at startup | Done |
-| Saved sign-ins | In the system's password store: Windows Credential Manager, or the Keychain on a Mac. Sign-ins saved by older versions move there on first start |
+| Saved sign-ins | In the system's password store: Windows Credential Manager, or the Keychain on a Mac. Sign-ins saved by older versions move there on first start. Removing an account also cancels its sign-in at Steam |
 | Account details: email, phone, Steam Guard and authenticator with dates, password and email change dates, store country, wallet, VAC | Done, native (Credentials service) |
 | Purchase history with "load more", refunds marked | Done, native (read from Steam's history page, like Steam's client) |
 | Licenses and product key activations, searchable | Done, native |
@@ -63,7 +63,7 @@ Steam's website" still works; it just isn't native yet.
 | Every owned game (all licenses through PICS) and installed games | Done |
 | Which systems a game runs on: a **Runs on** filter, a game-page line, and "Not available on macOS" for Windows-only games on a Mac without CrossOver or Wine | Done |
 | Steam Play on a Mac: Windows games through CrossOver or Wine, **Settings → Compatibility** (tools found, default, "all other titles") and **Properties → Compatibility** ("Force the use of a specific Steam Play compatibility tool") | Built. Big Picture too (button states, reason, Library settings). Windows-only games without a runner offer to install Wine (pinned, checksummed download) and Rosetta 2. **Screens not seen on a Mac yet** |
-| Search, filters (genre, features, Steam Deck status, installed, played), sort by name, recent, hours, size | Done. The filters, **Recent games** and **Ready to play** are kept across restarts |
+| Search, filters (genre, features, Steam Deck status, installed, played), sort by name, recent, hours, size | Done. The filters, **Recent games** and **Ready to play** are kept across restarts. **Ready to play** also lists games that are downloading or queued |
 | Home with recent games and shelves, game page with art, play bar, news and achievements | Done |
 | Collections, including your Steam Favorites and Hidden | Done, in step with Steam both ways. Edits made before Steam answers (or offline) are kept and sent once it does |
 | Dynamic collections | Shown with their games worked out from Steam's filters, including games added or removed by hand. Made from the library's filters (**Create Collection**) or edited here (right-click one, or its filter button), saved in Steam's own format. Only what you change is rewritten, and a save is refused if Steam's copy changed meanwhile. Filters this app can't write back exactly stay as they are: you can rename that collection, and change its filters in Steam |
@@ -90,7 +90,7 @@ Steam's website" still works; it just isn't native yet.
 | Dismiss individual pending or queued entries from Download Manager | Done. Dismissal is local and persists across restarts. Restore dismissed entries from the manager. A dismissed transfer is shown when it starts; pause, cancel, and remove from queue are separate actions |
 | The right version for your system: the macOS package on a Mac, with app bundles and run permissions restored | Done |
 | On a Mac, pick the macOS or the Windows (Steam Play) version when installing, each with its download size, in both modes. An install that would download nothing (no files of that version for your account) is refused with an explanation | Done. Not yet tried on a Mac |
-| Separate network and disk speeds, and what it's doing (downloading, writing to disk, verifying) | Done |
+| Separate network and disk speeds, and what it's doing (downloading, writing to disk, verifying) | Done, on the Downloads page at any window size, the game's page, Big Picture, and over the download status on every other page |
 | Every Steam download region and partner CDNs, sorted by measured speed | Done |
 | Bandwidth limit, update schedule, downloads while playing, automatic updates | Done |
 | Ask before quitting during a download | Done |
@@ -253,6 +253,7 @@ Details: [steam-compatibility.md](steam-compatibility.md).
 | Settings: account, friends (with voice: microphone, speakers, push-to-talk), security, notifications, interface, appearance, store, library, downloads, storage, cloud, compatibility (Steam Play, on a Mac), in game, accessibility, plugins | Done |
 | Themes: full skins with their own colors, fonts, images, icons, control styles and layout. Built in: **SteamInRust** (the default, after [Juxtopposed's Steam Redesign](https://www.figma.com/community/file/1302616100790619521/steam-redesign)) and **Classic** (the look before it). Your own themes load from a folder ([docs/themes.md](themes.md)) | Done. People upgrading are asked once whether to try the new look. There's no theme store yet |
 | Accent color, UI scale | Done |
+| Drag the header's sections (Store, Library, Community, you, …) into the order you want | Done, kept across restarts. The SteamInRust menu always stays first |
 | English, Russian, Simplified Chinese, Spanish, Brazilian Portuguese, German and French, picked from the system language | Done |
 | Installer, uninstaller, background updates checked with SHA-256 | Done. One download at a time; it continues after a restart or a dropped connection, and old installers are deleted. On a Mac: a disk image, and the app replaces itself on update |
 | Copy, cut and paste in every text field, with a right-click menu | Done |

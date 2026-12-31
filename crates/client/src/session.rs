@@ -108,10 +108,6 @@ pub async fn run(mut cmds: Cmds, sink: Sink) {
                     continue;
                 }
             },
-            Command::ForgetAccount { account } => {
-                store::remove(&account);
-                continue;
-            }
             // Signed out (the demo): a call is acted out.
             Command::Voice(op) => {
                 crate::voice::offline(op, &sink);
@@ -203,8 +199,58 @@ struct Logon {
     public_ip: u32,
 }
 
-/// `ClientLogon` with the saved refresh token, on a fresh connection.
+/// Steam won't take this saved sign-in anymore: cancelled, expired, or its
+/// password changed.
+fn is_refused(e: &Error) -> bool {
+    matches!(e, Error::Net(net::Error::EResult(eresult::ACCESS_DENIED | eresult::INVALID_PASSWORD | eresult::EXPIRED, _)))
+}
+
+/// Cancel a removed account's refresh token at Steam. Tries a few times: the
+/// token is already gone from this PC, so there's no later chance.
+pub(crate) async fn cancel_sign_in(account: store::SavedAccount) -> Result<(), Error> {
+    let mut last = None;
+    for wait in [0, 3, 10] {
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+        match try_cancel_sign_in(&account).await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                tracing::warn!("couldn't cancel the removed sign-in of {} at Steam: {e}", account.account_name);
+                last = Some(e);
+            }
+        }
+    }
+    Err(last.unwrap_or(net::Error::Timeout.into()))
+}
+
+async fn try_cancel_sign_in(account: &store::SavedAccount) -> Result<(), Error> {
+    let (conn, mut events) = connect_any().await?;
+    conn.send(emsg::CLIENT_HELLO, &CMsgClientHello { protocol_version: Some(PROTOCOL_VERSION) })?;
+    // Its own session id, so it can't replace a session of the same account
+    // (someone signing in again right after removing it).
+    match logon_as(&conn, &mut events, account, rand::random::<u32>().max(1)).await {
+        Ok(_) => {}
+        // Already no good (also when an earlier try worked, but its answer
+        // got lost).
+        Err(e) if is_refused(&e) => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    auth::revoke(&conn, &account.refresh_token).await?;
+    let _ = conn.send(emsg::CLIENT_LOG_OFF, &CMsgClientLogOff {});
+    Ok(())
+}
+
+/// [`logon_as`] for the app's own session. A saved sign-in Steam refuses is
+/// forgotten.
 async fn logon(conn: &Connection, events: &mut net::connection::Events, account: &store::SavedAccount) -> Result<Logon, Error> {
+    let result = logon_as(conn, events, account, logon_id()).await;
+    if result.as_ref().is_err_and(is_refused) {
+        store::remove(&account.account_name);
+    }
+    result
+}
+
+/// `ClientLogon` with the saved refresh token, on a fresh connection.
+async fn logon_as(conn: &Connection, events: &mut net::connection::Events, account: &store::SavedAccount, id: u32) -> Result<Logon, Error> {
     let device = Device::default();
     conn.set_session(account.steam_id, 0);
     conn.send(
@@ -223,7 +269,7 @@ async fn logon(conn: &Connection, events: &mut net::connection::Events, account:
             // of the app gets its own, like separate PCs; reconnecting keeps it,
             // so the new session replaces only our own old one.
             obfuscated_private_ip: Some(CMsgIpAddress {
-                ip: Some(c_msg_ip_address::Ip::V4(logon_id() ^ 0xBAAD_F00D)),
+                ip: Some(c_msg_ip_address::Ip::V4(id ^ 0xBAAD_F00D)),
             }),
             ..Default::default()
         },
@@ -231,9 +277,6 @@ async fn logon(conn: &Connection, events: &mut net::connection::Events, account:
     let reply = wait_for(events, emsg::CLIENT_LOGON_RESPONSE).await?;
     let resp: CMsgClientLogonResponse = reply.body()?;
     if resp.eresult() != eresult::OK {
-        if matches!(resp.eresult(), eresult::ACCESS_DENIED | eresult::INVALID_PASSWORD | eresult::EXPIRED) {
-            store::remove(&account.account_name);
-        }
         return Err(net::Error::EResult(resp.eresult(), String::new()).into());
     }
     let steam_id = reply.header.steamid.filter(|&s| s != 0).unwrap_or(account.steam_id);
@@ -575,7 +618,7 @@ async fn online(
         verifying: HashMap::new(),
         active: None,
         limit_kbps: 0,
-        concurrency: 16,
+        concurrency: 32,
         patching: depot::Patching { in_place: true, journal: true, ..Default::default() },
         update_hours: None,
         refresh_token: account.refresh_token.clone(),
@@ -883,8 +926,19 @@ async fn online(
                 Some(Command::StopGame { app_id }) => {
                     if let Some(dir) = st.official.get(&app_id).cloned() {
                         tokio::task::spawn_blocking(move || launch::kill_in_folder(&dir));
-                    } else if let Some(pid) = st.running.get(&app_id).copied() {
-                        tokio::task::spawn_blocking(move || launch::kill_tree(pid));
+                    } else {
+                        let pid = st.running.get(&app_id).copied().filter(|&p| p > 0);
+                        let dir = st.launched_dirs.get(&app_id).cloned();
+                        if pid.is_some() || dir.is_some() {
+                            tokio::task::spawn_blocking(move || {
+                                if let Some(pid) = pid {
+                                    launch::kill_tree(pid);
+                                }
+                                if let Some(dir) = dir {
+                                    launch::kill_in_folder(&dir);
+                                }
+                            });
+                        }
                     }
                 }
                 Some(Command::IdleStart { app_ids, duration, pause_on_launch }) => {
@@ -926,7 +980,6 @@ async fn online(
                     }
                 }
                 Some(Command::IdleStop) => st.stop_idle(false, sink),
-                Some(Command::ForgetAccount { account }) => store::remove(&account),
                 Some(Command::SendMessage { to, text }) => st.send_message(to, text, sink),
                 Some(Command::InviteToLobby { app_id, lobby, friend }) => {
                     // Steam's own lobby invite: it lets them in (private and
@@ -1257,6 +1310,17 @@ async fn online(
                         }
                     });
                 }
+                Some(Command::SetPreferredLender { family, app_id, lender, language }) => {
+                    let (conn, sink, me, ftx) = (st.conn.clone(), sink.clone(), st.me, family_tx.clone());
+                    tokio::spawn(async move {
+                        if let Err(e) = crate::account::set_preferred_lender(&conn, family, app_id, lender).await {
+                            sink(Event::Error(format!("Couldn't switch Steam Family copy: {e}")));
+                        }
+                        if let Some(map) = load_family(&conn, me, &language, &sink).await {
+                            let _ = ftx.send(map);
+                        }
+                    });
+                }
                 Some(Command::LoadPurchases { language, cursor }) => st.with_web(sink, move |web, sink| async move {
                     let more = cursor.is_some();
                     let result = match web {
@@ -1356,7 +1420,7 @@ async fn online(
                     st.limit_kbps = limit_kbps;
                     st.concurrency = concurrency.clamp(1, 64);
                     if let Some((_, p)) = &st.active {
-                        p.limit_kbps.store(limit_kbps, std::sync::atomic::Ordering::Relaxed);
+                        p.set_limit_kbps(limit_kbps);
                     }
                 }
                 Some(Command::UpdateInPlace { on, journal }) => st.patching = depot::Patching { in_place: on, journal, ..Default::default() },
@@ -1688,7 +1752,7 @@ async fn online(
             Some(call) = ipc_rx.recv() => st.ipc_call(call, sink),
             Some(app_id) = exit_rx.recv() => {
                 st.running.remove(&app_id);
-                st.official.remove(&app_id);
+                let was_official = st.official.remove(&app_id).is_some();
                 if let Some(token) = st.launch_tokens.remove(&app_id) {
                     launch::swap_exited(&token);
                     st.game_servers.stop(&token);
@@ -1714,6 +1778,8 @@ async fn online(
                 }
                 if st.playing == Some(app_id) {
                     st.playing = None;
+                }
+                if st.playing.is_none() && (was_official || st.official.is_empty()) {
                     // Launching paused idle farming; carry on now the game closed.
                     st.sync_idle_pause();
                     let _ = st.send_played();
@@ -2151,6 +2217,18 @@ impl Online {
                             tracing::info!("friend {id} is in lobby {} of app {:?}", lobby.unwrap_or(0), entry.game_app_id);
                         }
                         entry.lobby = lobby;
+                        // Mirror our own lobby/connect info for OfficialSteam games (e.g. CS2)
+                        // so SteamInRust's overlay can offer lobby/connect invites (#323).
+                        if id == self.me {
+                            if let Some(app) = entry.game_app_id.filter(|a| self.official.contains_key(a)) {
+                                if let Some(l) = lobby {
+                                    sink(Event::GameLobby { app_id: app, lobby: Some(l) });
+                                }
+                                if let Some(c) = &entry.connect {
+                                    sink(Event::GameConnect { app_id: app, connect: Some(c.clone()) });
+                                }
+                            }
+                        }
                         entry.broadcasting = f.broadcast_id.is_some_and(|b| b != 0);
                         self.friend_rich.insert(id, f.rich_presence.iter().map(|kv| (kv.key().to_string(), kv.value().to_string())).collect());
                     }
@@ -2440,23 +2518,38 @@ impl Online {
     fn pump(&mut self, sink: &Sink, done: &mpsc::UnboundedSender<(AppId, Result<String, String>)>) {
         // The queue is reported after the next game leaves it, so the one
         // that's downloading isn't also listed as "queued".
-        if self.active.is_some() || self.link != Link::Online || !self.apps_fresh {
+        let (req, app) = loop {
+            if self.active.is_some() || self.link != Link::Online || !self.apps_fresh {
+                sink(Event::DownloadQueue(self.queue.iter().map(|q| q.app_id).collect()));
+                return;
+            }
+            let in_hours = self.in_update_hours();
+            let next = crate::download::take_next(&mut self.queue, in_hours);
             sink(Event::DownloadQueue(self.queue.iter().map(|q| q.app_id).collect()));
-            return;
-        }
-        let in_hours = self.in_update_hours();
-        let next = crate::download::take_next(&mut self.queue, in_hours);
-        sink(Event::DownloadQueue(self.queue.iter().map(|q| q.app_id).collect()));
-        let Some(req) = next else { return };
-        let app_id = req.app_id;
-        let Some(app) = self.apps.get(&app_id).cloned() else {
-            let _ = done.send((app_id, Err("Your library is still loading. Try again in a moment.".into())));
-            return;
+            let Some(req) = next else { return };
+            let app_id = req.app_id;
+            match self.apps.get(&app_id).cloned() {
+                Some(app) => break (req, app),
+                None => {
+                    // The fresh library is in place, so this isn't a loading
+                    // race: the account doesn't own the app (another account's
+                    // or a Steam Family game installed on this PC, say). An
+                    // automatic update is just skipped; a request the player
+                    // made says so. Carry on with the next queued game.
+                    if req.auto {
+                        tracing::debug!("skipping automatic update of {app_id}: not in this account's library");
+                    } else {
+                        let _ = done.send((app_id, Err("This game isn't in your library any more.".into())));
+                    }
+                    self.save_downloads();
+                }
+            }
         };
+        let app_id = req.app_id;
         self.active_req = Some(req.clone());
         let dest = req.library.join("steamapps").join("common").join(if app.install_dir.is_empty() { &app.name } else { &app.install_dir });
         let progress = std::sync::Arc::new(depot::Progress::default());
-        progress.limit_kbps.store(self.limit_kbps, std::sync::atomic::Ordering::Relaxed);
+        progress.set_limit_kbps(self.limit_kbps);
         progress.concurrency.store(self.concurrency, std::sync::atomic::Ordering::Relaxed);
         self.active = Some((app_id, progress.clone()));
         let owned: std::collections::HashSet<AppId> = self.apps.keys().copied().collect();
@@ -2876,6 +2969,33 @@ impl Online {
                 .await;
             if let Ok(c) = custom {
                 info.theme = c.profile_theme.as_ref().map(|t| t.theme_id().to_string()).unwrap_or_default();
+                info.customizations = c
+                    .customizations
+                    .into_iter()
+                    .filter(|x| x.active())
+                    .map(|x| model::ProfileShowcase {
+                        customization_type: x.customization_type() as i32,
+                        large: x.large(),
+                        level: x.level(),
+                        slots: x
+                            .slots
+                            .into_iter()
+                            .map(|s| model::ProfileShowcaseSlot {
+                                slot: s.slot(),
+                                app_id: s.appid(),
+                                published_file_id: s.publishedfileid(),
+                                item_asset_id: s.item_assetid(),
+                                item_context_id: s.item_contextid(),
+                                title: s.title().to_string(),
+                                notes: s.notes().to_string(),
+                                account_id: s.accountid(),
+                                badge_id: s.badgeid(),
+                                replay_year: s.replay_year(),
+                            })
+                            .collect(),
+                    })
+                    .collect();
+                info.customizations_loaded = true;
             }
             let reply = conn
                 .request(emsg::CLIENT_FRIEND_PROFILE_INFO, &CMsgClientFriendProfileInfo { steamid_friend: Some(steam_id) })
@@ -2890,7 +3010,7 @@ impl Online {
                     .join(", ");
                 info.member_since = Some(r.time_created() as u64).filter(|t| *t > 0);
             }
-            (info.visibility, info.vac_banned) = public_summary(steam_id).await;
+            (info.visibility, info.vac_banned, info.country_code) = public_summary(steam_id).await;
             sink(Event::Profile(info));
         });
     }
@@ -3349,7 +3469,8 @@ async fn reload_achievements(conn: Connection, me: SteamId, app_id: AppId, langu
             return Ok(());
         }
         let Some(app) = self.apps.get(&app_id) else {
-            sink(Event::Error("Library is still loading, try again in a moment".into()));
+            let msg = if self.apps_fresh { "This game isn't in your library any more." } else { "Library is still loading, try again in a moment" };
+            sink(Event::Error(msg.into()));
             return Ok(());
         };
         if shared_copy_in_use(self.me, app_id, &self.family_shared, &self.family_running) {
@@ -3453,10 +3574,18 @@ async fn reload_achievements(conn: Connection, me: SteamId, app_id: AppId, langu
         sink(Event::LaunchMode { app_id, mode: mode.clone() });
         match mode {
             crate::LaunchMode::OfficialSteam { .. } => {
-                // The official client runs it; we only follow along. No
-                // GamesPlayed from us (Steam sends its own) and no cloud sync.
+                // The official client runs it; we only follow along. Pause any
+                // idle farming and clear our GamesPlayed list so Valve doesn't
+                // think the game is already running on another PC (#359).
                 self.running.insert(app_id, 0);
                 self.official.insert(app_id, dir.to_path_buf());
+                self.sync_idle_pause();
+                if self.link == Link::Online && self.playing.is_none() {
+                    let _ = games_played(&self.conn, &[]);
+                }
+                if self.idle.active() {
+                    sink(Event::Idle(self.idle.status()));
+                }
                 let (tx, sink, args, me, offline) = (exit_tx.clone(), sink.clone(), args.clone(), self.me, self.link != Link::Online);
                 tokio::task::spawn_blocking(move || {
                     let started = || sink(Event::GameStarted { app_id });
@@ -3471,8 +3600,10 @@ async fn reload_achievements(conn: Connection, me: SteamId, app_id: AppId, langu
                 let token = self.ipc.register(app_id);
                 let is64 = launch::exe_is_64bit(app, dir, args.launch_index).unwrap_or(true);
                 let dll = launch::steamclient_dll(is64);
+                // This may be a launcher whose game has the other bitness.
+                let other = launch::steamclient_dll(!is64);
                 let account_id = model::account_id(self.me);
-                let swapped = dll.as_deref().ok_or_else(|| "steamclient DLL missing".to_string()).and_then(|d| launch::swap_begin(&token, d, is64, account_id));
+                let swapped = dll.as_deref().ok_or_else(|| "steamclient DLL missing".to_string()).and_then(|d| launch::swap_begin(&token, d, is64, other.as_deref(), account_id));
                 let started = swapped.and_then(|_| launch::spawn_with_steamclient(app, dir, args, &self.ipc.env_value(&token), &self.account));
                 match started {
                     Ok(child) => {
@@ -3482,7 +3613,12 @@ async fn reload_achievements(conn: Connection, me: SteamId, app_id: AppId, langu
                         } else {
                             self.friend_updates.remove(&app_id);
                         }
-                        // A game that never loads the DLL mustn't keep it in the registry.
+                        // Windows: no time limit. The player may stay in a launcher as
+                        // long as they like (Arkham Asylum's Advanced Launcher) before
+                        // the game looks for our DLL; closing it puts Valve's back.
+                        // macOS: a game that never loads ours mustn't keep the service
+                        // name, which Valve's client needs when it starts.
+                        #[cfg(target_os = "macos")]
                         tokio::spawn(async move {
                             tokio::time::sleep(Duration::from_secs(300)).await;
                             launch::swap_loaded(&token);
@@ -4043,8 +4179,16 @@ impl Online {
         if !self.idle.active() {
             return;
         }
-        match self.playing {
-            Some(app) if self.idle.pause_on_launch => {
+        // Always pause idle farming while an OfficialSteam game runs so Valve
+        // doesn't reject it as "already running on another computer" (#359).
+        let official_app = self.official.keys().next().copied();
+        match (official_app, self.playing) {
+            (Some(app), _) => {
+                if self.idle.paused_for != Some(app) {
+                    self.idle.pause(app);
+                }
+            }
+            (None, Some(app)) if self.idle.pause_on_launch => {
                 if self.idle.paused_for != Some(app) {
                     self.idle.pause(app);
                 }
@@ -4340,26 +4484,45 @@ fn econ_item(owner: SteamId, a: &CEconAsset, d: &CEconItemDescription) -> model:
     }
 }
 
-/// A profile's community visibility, from its public XML summary.
-/// Visibility and VAC status from the profile's public XML summary.
-async fn public_summary(steam_id: SteamId) -> (model::Visibility, bool) {
+/// Visibility, VAC status, and country code from the profile's public pages.
+async fn public_summary(steam_id: SteamId) -> (model::Visibility, bool, Option<String>) {
     static HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     let http = HTTP.get_or_init(|| reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap_or_default());
-    let url = format!("https://steamcommunity.com/profiles/{steam_id}/?xml=1");
-    let Ok(body) = async { http.get(url).send().await?.text().await }.await else { return (model::Visibility::Unknown, false) };
-    let tag = |name: &str| -> Option<String> {
-        let open = format!("<{name}>");
-        let start = body.find(&open)? + open.len();
-        let end = body[start..].find('<')? + start;
-        Some(body[start..end].trim().to_string())
+    let xml_url = format!("https://steamcommunity.com/profiles/{steam_id}/?xml=1");
+    let html_url = format!("https://steamcommunity.com/profiles/{steam_id}/");
+    let (xml, html) = tokio::join!(
+        async { http.get(xml_url).send().await?.text().await },
+        async { http.get(html_url).send().await?.text().await },
+    );
+    let (vis, vac) = match xml {
+        Ok(body) => {
+            let tag = |name: &str| -> Option<String> {
+                let open = format!("<{name}>");
+                let start = body.find(&open)? + open.len();
+                let end = body[start..].find('<')? + start;
+                Some(body[start..end].trim().to_string())
+            };
+            let vis = match tag("visibilityState").as_deref() {
+                Some("3") => model::Visibility::Public,
+                Some("2") => model::Visibility::FriendsOnly,
+                Some("1") => model::Visibility::Private,
+                _ => model::Visibility::Unknown,
+            };
+            (vis, tag("vacBanned").as_deref() == Some("1"))
+        }
+        Err(_) => (model::Visibility::Unknown, false),
     };
-    let vis = match tag("visibilityState").as_deref() {
-        Some("3") => model::Visibility::Public,
-        Some("2") => model::Visibility::FriendsOnly,
-        Some("1") => model::Visibility::Private,
-        _ => model::Visibility::Unknown,
-    };
-    (vis, tag("vacBanned").as_deref() == Some("1"))
+    let country = html.ok().and_then(|body| parse_country_flag(&body));
+    (vis, vac, country)
+}
+
+/// Extracts the two-letter ISO country code from Steam's `countryflags/XX.gif`.
+fn parse_country_flag(html: &str) -> Option<String> {
+    html.split("countryflags/")
+        .nth(1)
+        .and_then(|rest| rest.split('.').next())
+        .filter(|c| c.len() == 2 && c.chars().all(|ch| ch.is_ascii_alphabetic()))
+        .map(|c| c.to_lowercase())
 }
 
 
@@ -4512,4 +4675,25 @@ fn wishlist_in_order(items: &[proto::webui::CWishlistGetWishlistResponseWishlist
     let mut ranked: Vec<crate::wishlist::Ranked> = items.iter().map(|i| crate::wishlist::Ranked { app_id: i.appid(), priority: i.priority(), added: i.date_added() as u64 }).collect();
     crate::wishlist::sort(&mut ranked);
     ranked.into_iter().map(|r| (r.app_id, r.added)).collect()
+}
+
+#[cfg(test)]
+mod cancel_sign_in_tests {
+    use super::*;
+
+    /// Only Steam's own "no" counts as an already cancelled sign-in. If a
+    /// network failure did, a live token would be reported as cancelled.
+    #[test]
+    fn only_a_refusal_counts_as_already_cancelled() {
+        let steam = |code| Error::Net(net::Error::EResult(code, String::new()));
+        for code in [eresult::ACCESS_DENIED, eresult::INVALID_PASSWORD, eresult::EXPIRED] {
+            assert!(is_refused(&steam(code)), "{code}");
+        }
+        for code in [eresult::FAIL, eresult::SERVICE_UNAVAILABLE, eresult::TRY_ANOTHER_CM, eresult::RATE_LIMIT_EXCEEDED, eresult::LOGIN_THROTTLED] {
+            assert!(!is_refused(&steam(code)), "{code}");
+        }
+        for e in [net::Error::Timeout, net::Error::Disconnected, net::Error::NoServers] {
+            assert!(!is_refused(&e.into()));
+        }
+    }
 }

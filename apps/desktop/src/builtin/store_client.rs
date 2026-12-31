@@ -84,10 +84,47 @@ impl Store {
         let y = bar.center().y;
         let signed_in = ctx.state.steam_id != 0;
         let mut menus = self.client_menus(signed_in);
-        // Not enough room for six names and the search: the last three share one.
-        if col.width() < t.px(1040.0) {
+        let font = w::font_medium(t.px(13.0));
+
+        // Measure the right-hand Wishlist / Cart links first so we know how
+        // much width is left for the menus + search bar in every language.
+        let cart = ctx.state.cart.as_ref().map(|c| c.len()).unwrap_or(0);
+        let wished = ctx.state.wishlist.as_ref().map(|w| w.len()).unwrap_or(0);
+        let lists: Vec<_> = [(cart > 0 || !signed_in, icons::CART, t!("Cart"), cart, View::Cart), (signed_in, icons::STAR, t!("Wishlist"), wished, View::Wishlist)]
+            .into_iter()
+            .filter(|l| l.0)
+            .collect();
+        let lists_w: f32 = lists
+            .iter()
+            .map(|(_, _, label, n, _)| {
+                let count = if *n > 0 { n.to_string() } else { String::new() };
+                let cw = ui.painter().layout_no_wrap(count, w::font(t.px(11.0)), t.text).size().x;
+                let lw = ui.painter().layout_no_wrap(label.to_string(), font.clone(), t.text).size().x;
+                lw + cw + t.px(5.0 + 44.0)
+            })
+            .sum();
+
+        // Dynamically fold trailing menus into "More" whenever all labels +
+        // Wishlist/Cart + a usable search box wouldn't fit (fixes Russian &
+        // other long translations at default window width).
+        let menu_gap = t.px(28.0);
+        let menu_w = |ui: &Ui, label: &str| ui.painter().layout_no_wrap(label.to_string(), font.clone(), t.text).size().x + menu_gap;
+        let min_search = t.px(200.0);
+        let avail_menus = (col.width() - lists_w - min_search - t.px(16.0)).max(t.px(120.0));
+        let total_w: f32 = menus.iter().map(|(l, _)| menu_w(ui, l)).sum();
+        if total_w > avail_menus && menus.len() > 2 {
+            let more_w = menu_w(ui, t!("More"));
+            let mut keep = menus.len();
+            while keep > 1 {
+                let used: f32 = menus[..keep].iter().map(|(l, _)| menu_w(ui, l)).sum();
+                if used + more_w <= avail_menus {
+                    break;
+                }
+                keep -= 1;
+            }
+            keep = keep.max(1);
             let mut rest = Vec::new();
-            for (_, rows) in menus.drain(3..) {
+            for (_, rows) in menus.drain(keep..) {
                 if !rest.is_empty() {
                     rest.push(None);
                 }
@@ -95,9 +132,9 @@ impl Store {
             }
             menus.push((t!("More"), rest));
         }
+
         let mut go = None;
         let mut x = col.left() + t.px(2.0);
-        let font = w::font_medium(t.px(13.0));
         for (label, rows) in &menus {
             let r = text_link(ui, &format!("store-{label}"), pos2(x, y), label, font.clone(), vec2(t.px(8.0), t.px(13.0)), |h| w::mix(t.text, t.on_accent, 0.5 + h * 0.5));
             w::icon_centered(ui.painter(), pos2(r.rect.right() + t.px(11.0), y), icons::CARET_DOWN, t.px(11.0), t.text);
@@ -113,15 +150,12 @@ impl Store {
                     }
                 }
             });
-            x = r.rect.right() + t.px(38.0);
+            x = r.rect.right() + menu_gap;
         }
 
         // The wishlist and, with something in it, the cart at the right end.
         let mut right = col.right() - t.px(6.0);
-        let cart = ctx.state.cart.as_ref().map(|c| c.len()).unwrap_or(0);
-        let wished = ctx.state.wishlist.as_ref().map(|w| w.len()).unwrap_or(0);
-        let lists = [(cart > 0 || !signed_in, icons::CART, t!("Cart"), cart, View::Cart), (signed_in, icons::STAR, t!("Wishlist"), wished, View::Wishlist)];
-        for (_, icon, label, n, view) in lists.into_iter().filter(|l| l.0) {
+        for (_, icon, label, n, view) in lists {
             let count = if n > 0 { n.to_string() } else { String::new() };
             let count = ui.painter().layout_no_wrap(count, w::font(t.px(11.0)), t.text);
             let width = ui.painter().layout_no_wrap(label.to_string(), font.clone(), t.text).size().x;
@@ -136,9 +170,10 @@ impl Store {
             right = left - t.px(44.0);
         }
 
-        // The search between them.
-        let left = x + t.px(3.0);
-        let field = Rect::from_min_max(pos2(left.max(right - t.px(384.0)), bar.top() + t.px(6.0)), pos2(right, bar.top() + t.px(40.0)));
+        // The search between them (always fits thanks to dynamic folding above).
+        let left = x + t.px(4.0);
+        let max_right = right.max(left + t.px(120.0)).min(col.right());
+        let field = Rect::from_min_max(pos2(left.max(max_right - t.px(384.0)), bar.top() + t.px(6.0)), pos2(max_right, bar.top() + t.px(40.0)));
         if field.width() > t.px(90.0) {
             let mut c = ui.new_child(UiBuilder::new().max_rect(field));
             self.search_box(&mut c, t, ctx, field.width());
@@ -577,19 +612,20 @@ fn flag(ui: &Ui, t: &Theme, img: Rect, label: &str, color: Color32, starred: boo
 
 /// A filled five-pointed star (the icon font only has its outline).
 pub(super) fn star(ui: &Ui, c: egui::Pos2, radius: f32, color: Color32) {
+    // Inner radius ratio of a classic straight-armed pentagram: cos(72°)/cos(36°).
+    let inner = radius * 0.381_966;
     let at = |i: usize| {
         let a = std::f32::consts::PI * (i as f32 / 5.0 - 0.5);
-        c + vec2(a.cos(), a.sin()) * if i % 2 == 0 { radius } else { radius * 0.45 }
+        c + vec2(a.cos(), a.sin()) * if i % 2 == 0 { radius } else { inner }
     };
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(c, color);
-    for i in 0..10 {
-        mesh.colored_vertex(at(i), color);
+    let pts: [egui::Pos2; 10] = std::array::from_fn(at);
+    // Draw five overlapping convex triangles (one per arm, spanning to the two
+    // opposite inner vertices) so egui feathers every outer edge cleanly with
+    // exact collinear arms instead of a chunky unfeathered raw mesh.
+    for k in 0..5 {
+        let tri = vec![pts[k * 2], pts[(k * 2 + 3) % 10], pts[(k * 2 + 7) % 10]];
+        ui.painter().add(egui::Shape::convex_polygon(tri, color, Stroke::NONE));
     }
-    for i in 0..10u32 {
-        mesh.add_triangle(0, i + 1, (i + 1) % 10 + 1);
-    }
-    ui.painter().add(mesh);
 }
 
 /// A price as the store writes it, ending at `right`, `height` tall: the

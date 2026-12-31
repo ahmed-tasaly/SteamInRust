@@ -242,9 +242,15 @@ pub async fn raw_app_info(conn: &Connection, id: AppId) -> Option<vdf::Obj> {
     None
 }
 
-/// Names of any apps, from their public info (no ownership needed).
+/// Names of any apps, from their public info (no ownership needed). Also
+/// remembers where their pictures are, for the ones not in the library.
 pub async fn names(conn: &Connection, ids: &[AppId]) -> Result<Vec<(AppId, String)>> {
     let apps = app_info(conn, ids, &HashMap::new()).await?;
+    for a in &apps {
+        for path in &a.art {
+            model::art::remember(a.app_id, path);
+        }
+    }
     Ok(apps.into_iter().filter(|a| a.name != "Unknown").map(|a| (a.app_id, a.name)).collect())
 }
 
@@ -402,11 +408,14 @@ fn parse_app(id: AppId, text: &str) -> Option<OwnedApp> {
 /// Art in Steam's newer layout ("<hash>/header.jpg"): the header, and the
 /// library capsule, hero and logo from `library_assets_full`. English first.
 fn art_paths(common: &vdf::Obj) -> Vec<String> {
-    fn walk(o: &vdf::Obj, english: bool, out: &mut Vec<(bool, String)>) {
+    fn is_unhashed_capsule(s: &str) -> bool {
+        matches!(s, "library_capsule.jpg" | "library_600x900.jpg" | "library_capsule_2x.jpg" | "library_600x900_2x.jpg")
+    }
+    fn walk(o: &vdf::Obj, english: bool, in_full: bool, out: &mut Vec<(bool, String)>) {
         for (k, v) in o.iter() {
             match v {
-                vdf::Value::Str(s) if s.contains('/') => out.push((english || k == "english", s.clone())),
-                vdf::Value::Obj(inner) => walk(inner, english || k == "english", out),
+                vdf::Value::Str(s) if s.contains('/') || (in_full && is_unhashed_capsule(s)) => out.push((english || k == "english", s.clone())),
+                vdf::Value::Obj(inner) => walk(inner, english || k == "english", in_full, out),
                 _ => {}
             }
         }
@@ -414,7 +423,7 @@ fn art_paths(common: &vdf::Obj) -> Vec<String> {
     let mut found = Vec::new();
     for key in ["header_image", "library_assets_full"] {
         if let Some(o) = common.obj(key) {
-            walk(o, false, &mut found);
+            walk(o, false, key == "library_assets_full", &mut found);
         }
     }
     // English versions win when a file has several languages.

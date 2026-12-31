@@ -11,6 +11,10 @@ use ui::{Theme, icons, widgets as w};
 
 #[path = "settings_client.rs"]
 mod like_client;
+#[path = "settings_search.rs"]
+mod search;
+#[path = "settings_storage.rs"]
+mod storage;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Section {
@@ -94,6 +98,8 @@ pub struct AppFlags {
     /// Optional Steam-style friend activity pop-ups (lower-right corner, even when minimized).
     pub toast_friend_online: bool,
     pub toast_friend_game: bool,
+    /// Dock the chat panel on the right side of Friends & Chat (#316).
+    pub chat_on_right: bool,
     /// Which version of the logo the tray icon shows.
     pub tray_icon: ui::brand::Logo,
     /// macOS: a Dock icon (off: the menu bar only).
@@ -115,13 +121,14 @@ pub type SharedFlags = std::sync::Arc<std::sync::Mutex<AppFlags>>;
 
 pub struct Settings {
     section: Section,
+    storage: storage::Storage,
     /// Account details, purchase history, licenses, family.
     acct: super::settings_account::AccountPages,
     flags: SharedFlags,
     /// Cached "are we the steam:// handler?" (registry lookups are slow).
     handler: Option<bool>,
     /// The search box above the sections.
-    search: String,
+    search: search::Search,
     /// Privacy asked for, and a change sent to Steam but not back yet.
     privacy_asked: bool,
     privacy_pending: Option<ProfilePrivacy>,
@@ -138,10 +145,11 @@ impl Settings {
     pub fn new(flags: SharedFlags) -> Self {
         Self {
             section: Section::default(),
+            storage: Default::default(),
             acct: Default::default(),
             flags,
             handler: None,
-            search: String::new(),
+            search: Default::default(),
             privacy_asked: false,
             privacy_pending: None,
             user_themes: None,
@@ -190,6 +198,9 @@ impl Extension for Settings {
 
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
         self.acct.family_manager.event(event, ctx);
+        if matches!(event, client::Event::LoggedIn { .. }) {
+            self.storage = Default::default();
+        }
         // Steam refused a privacy change: show what it has again.
         if let client::Event::ProfileSaved { what: model::ProfileSave::Privacy, result } = event {
             if result.is_err() {
@@ -202,6 +213,7 @@ impl Extension for Settings {
         let t = ctx.theme.clone();
         let mut pick = None;
         let mut search = std::mem::take(&mut self.search);
+        let mut hit = None;
         let current = self.section;
         layout(
             ui,
@@ -210,13 +222,14 @@ impl Extension for Settings {
             |_| {},
             |ui| {
                 if t.is_client(ui::theme::Area::Settings) {
-                    pick = client_nav(ui, &t, &mut search, current);
+                    pick = client_nav(ui, &t, &mut search.text, current);
+                    hit = search.results(ui, &t);
                     return;
                 }
                 let width = ui.available_width();
-                w::search(ui, &t, &mut search, t!("Search settings…"), width);
+                w::search(ui, &t, &mut search.text, t!("Search settings…"), width);
                 ui.add_space(t.spacing.sm + 2.0);
-                let q = search.trim().to_lowercase();
+                let q = search.text.trim().to_lowercase();
                 for entry in SECTIONS {
                     match entry {
                         None if q.is_empty() => nav_divider(ui, &t),
@@ -234,6 +247,7 @@ impl Extension for Settings {
                         }
                     }
                 }
+                hit = search.results(ui, &t);
             },
             |ui| {
                 if let Some((_, en, _)) = like_client::SECTIONS.iter().flatten().find(|(s, ..)| *s == current) {
@@ -243,7 +257,7 @@ impl Extension for Settings {
                     Section::Account | Section::Wallet if self.acct.view != Default::default() => self.acct.show(ui, &t, ctx),
                     Section::Account => self.account(ui, &t, ctx),
                     Section::Wallet => wallet(ui, &t, ctx, &mut self.acct),
-                    Section::Friends => friends_chat(ui, &t, ctx),
+                    Section::Friends => friends_chat(ui, &t, ctx, &self.flags),
                     Section::Family => group(ui, &t, t!("Family"), |ui| self.acct.family(ui, &t, ctx)),
                     Section::Security => security(ui, &t, ctx, &mut self.acct),
                     Section::Privacy => self.privacy(ui, &t, ctx),
@@ -266,11 +280,24 @@ impl Extension for Settings {
                     }),
                     Section::Overlay => overlay(ui, &t, ctx, &self.flags),
                     Section::Controller => controller_section(ui, &t, &self.controller_fw),
-                    Section::Folders => folders(ui, &t, ctx),
+                    Section::Folders => {
+                        folders(ui, &t, ctx);
+                        self.storage.show(ui, &t, ctx.local);
+                    }
                     Section::About => about(ui, &t),
                 }
             },
         );
+        search::clear_target(ui);
+        if let Some((section, label)) = hit {
+            search.text.clear();
+            if let Some(arg) = search::download_target(label) {
+                ctx.navigate("downloads", Some(arg.into()));
+            } else {
+                pick = Some(section);
+                search::target(ui, label);
+            }
+        }
         self.search = search;
         if let Some(s) = pick {
             self.section = s;
@@ -372,6 +399,7 @@ pub(crate) fn nav_divider(ui: &mut Ui, t: &Theme) {
 
 /// A group of settings ("Profile", "Contact Info").
 pub(crate) fn group<R>(ui: &mut Ui, t: &Theme, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    search::reveal(ui, title);
     if t.is_client(ui::theme::Area::Settings) {
         return like_client::group(ui, t, title, add);
     }
@@ -392,6 +420,7 @@ fn label_w(ui: &Ui) -> f32 {
 /// One setting: its name (with an "i" explaining it), its value, then
 /// buttons or notes. `value` and `rest` draw left to right.
 pub(crate) fn row(ui: &mut Ui, t: &Theme, label: &str, tip: &str, value: impl FnOnce(&mut Ui), rest: impl FnOnce(&mut Ui)) {
+    search::reveal(ui, label);
     if t.is_client(ui::theme::Area::Settings) {
         return like_client::row(ui, t, label, tip, None, |ui| {
             value(ui);
@@ -459,6 +488,7 @@ pub(crate) fn row_sized(ui: &mut Ui, t: &Theme, label: &str, tip: &str, wanted: 
 /// A row whose value is text (in `color`) and whose only action is a
 /// button; true when the button is pressed.
 pub(crate) fn text_row(ui: &mut Ui, t: &Theme, label: &str, tip: &str, value: &str, color: egui::Color32, button: Option<&str>) -> bool {
+    search::reveal(ui, label);
     let mut clicked = false;
     if t.is_client(ui::theme::Area::Settings) {
         like_client::row(ui, t, label, tip, Some((value, color)), |ui| {
@@ -499,6 +529,7 @@ pub(crate) fn secondary(ui: &mut Ui, t: &Theme, label: &str) -> bool {
 pub(crate) fn switch_row(ui: &mut Ui, t: &Theme, label: &str, note: &str, value: &mut bool) -> bool {
     let mut changed = false;
     if t.is_client(ui::theme::Area::Settings) {
+        search::reveal(ui, label);
         like_client::row(ui, t, label, note, None, |ui| changed = w::toggle(ui, t, value).changed());
         return changed;
     }
@@ -997,7 +1028,7 @@ fn tray_icon_picker(ui: &mut Ui, t: &Theme, flags: &SharedFlags) {
     flags.lock().unwrap().tray_icon = current;
 }
 
-fn friends_chat(ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+fn friends_chat(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags) {
     group(ui, t, t!("Friends & Chat"), |ui| {
         let code = (ctx.state.steam_id & 0xFFFF_FFFF).to_string();
         if text_row(ui, t, t!("Your friend code"), t!("Friends can add you with this code."), &code, t.accent, Some(t!("Copy"))) {
@@ -1010,6 +1041,14 @@ fn friends_chat(ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         if text_row(ui, t, t!("Privacy"), t!("Who can see your status and send invites"), "", t.text_dim, Some(t!("Privacy settings"))) {
             ctx.navigate("settings", Some("privacy".into()));
         }
+        let mut f = flags.lock().unwrap();
+        switch_row(
+            ui,
+            t,
+            t!("Dock chat panel on the right"),
+            t!("Place the friends list on the left and the active chat on the right."),
+            &mut f.chat_on_right,
+        );
     });
     super::friends::voice_settings(ui, t, ctx);
 }
@@ -1711,7 +1750,7 @@ pub fn toggle(on: &mut bool) -> impl egui::Widget + '_ {
         }
         let k = ui.ctx().animate_bool_with_time(resp.id, *on, 0.15);
         let v = ui.visuals();
-        let fill = w::mix(v.widgets.inactive.bg_fill, v.selection.stroke.color, k);
+        let fill = w::mix(v.widgets.inactive.bg_fill, v.hyperlink_color, k);
         let fill = if ui.is_enabled() { fill } else { fill.gamma_multiply(0.5) };
         ui.painter().rect_filled(rect, egui::CornerRadius::same(11), fill);
         let x = egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, k);

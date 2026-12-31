@@ -8,8 +8,19 @@ pub enum Block {
     Paragraph(Vec<(String, bool)>),
     Bullet(Vec<(String, bool)>),
     Image(String),
+    /// A short silent clip that plays in a loop, with the picture to show
+    /// until it does and its size in pixels.
+    Clip { mp4: String, poster: Option<String>, size: Option<(u32, u32)> },
     /// A YouTube video id.
     Video(String),
+    /// A picture or clip the page's author moved off the left edge.
+    Aligned(Align, Box<Block>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    Center,
+    Right,
 }
 
 /// Plain text with tags removed and entities decoded.
@@ -52,6 +63,27 @@ fn attr(tag: &str, name: &str) -> Option<String> {
     Some(rest[..rest.find('"')?].to_string())
 }
 
+/// The side a tag's `text-align` style puts its content on, if it has one
+/// (`Some(None)`: the left).
+fn text_align(tag: &str) -> Option<Option<Align>> {
+    let style = attr(tag, "style")?.to_ascii_lowercase();
+    let value = style.split(';').find_map(|rule| rule.trim().strip_prefix("text-align")?.trim_start().strip_prefix(':').map(str::trim).map(String::from))?;
+    Some(match value.as_str() {
+        "center" => Some(Align::Center),
+        "right" | "end" => Some(Align::Right),
+        _ => None,
+    })
+}
+
+/// A tag's `width` and `height`, which Steam writes without quotes.
+fn size(tag: &str) -> Option<(u32, u32)> {
+    let side = |name: &str| {
+        let value = tag.split_whitespace().find_map(|a| a.strip_prefix(name)?.strip_prefix('='))?;
+        value.trim_matches(['"', '/']).parse::<u32>().ok().filter(|n| (1..=8192).contains(n))
+    };
+    Some((side("width")?, side("height")?))
+}
+
 pub fn valid_http_url(raw: &str) -> Option<String> {
     let s = raw.trim();
     if s.chars().any(|c| c.is_control()) {
@@ -78,6 +110,11 @@ pub fn valid_http_url(raw: &str) -> Option<String> {
     Some(s.to_string())
 }
 
+/// The clips come as WebM too, which the app's player can't play.
+fn is_mp4(url: &str) -> bool {
+    url.split(['?', '#']).next().is_some_and(|path| path.to_ascii_lowercase().ends_with(".mp4"))
+}
+
 pub fn valid_youtube_id(raw: &str) -> Option<&str> {
     let id = raw.trim();
     (!id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')).then_some(id)
@@ -90,6 +127,11 @@ pub fn parse(html: &str) -> Vec<Block> {
     let mut in_heading = false;
     let mut in_li = false;
     let mut buf = String::new();
+    // The `<video>` being read: (poster, MP4, size).
+    type OpenClip = (Option<String>, Option<String>, Option<(u32, u32)>);
+    let mut clip: Option<OpenClip> = None;
+    // The open paragraphs and boxes, and the side each puts its content on.
+    let mut boxes: Vec<(String, Option<Align>)> = Vec::new();
 
     fn push_text(runs: &mut Vec<(String, bool)>, buf: &mut String, bold: bool) {
         let t = decode(buf);
@@ -116,6 +158,20 @@ pub fn parse(html: &str) -> Vec<Block> {
         }
         runs.clear();
     }
+    /// A clip that plays, else its still picture.
+    fn push_clip(blocks: &mut Vec<Block>, clip: Option<OpenClip>, align: Option<Align>) {
+        match clip {
+            Some((poster, Some(mp4), size)) => blocks.push(aligned(Block::Clip { mp4, poster, size }, align)),
+            Some((Some(poster), None, _)) => blocks.push(aligned(Block::Image(poster), align)),
+            _ => {}
+        }
+    }
+    fn aligned(block: Block, align: Option<Align>) -> Block {
+        match align {
+            Some(a) => Block::Aligned(a, Box::new(block)),
+            None => block,
+        }
+    }
 
     let mut rest = html;
     while !rest.is_empty() {
@@ -127,6 +183,19 @@ pub fn parse(html: &str) -> Vec<Block> {
             let lower = tag.to_ascii_lowercase();
             let name = lower.trim_start_matches('/').split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("");
             let closing = lower.starts_with('/');
+            let align = boxes.last().and_then(|b| b.1);
+            if matches!(name, "p" | "div") {
+                // A new paragraph ends the one before it, closed or not.
+                if (closing || name == "p")
+                    && let Some(i) = boxes.iter().rposition(|b| b.0 == name)
+                {
+                    boxes.truncate(i);
+                }
+                if !closing {
+                    let outer = boxes.last().and_then(|b| b.1);
+                    boxes.push((name.to_string(), text_align(tag).unwrap_or(outer)));
+                }
+            }
             match name {
                 "b" | "strong" => {
                     push_text(&mut runs, &mut buf, bold > 0);
@@ -160,14 +229,21 @@ pub fn parse(html: &str) -> Vec<Block> {
                     push_text(&mut runs, &mut buf, bold > 0);
                     flush(&mut blocks, &mut runs, in_li);
                     if let Some(src) = attr(tag, "src").map(|s| decode(&s)).and_then(|s| valid_http_url(&s)) {
-                        blocks.push(Block::Image(src));
+                        blocks.push(aligned(Block::Image(src), align));
                     }
                 }
-                "video" if !closing => {
+                "video" => {
                     push_text(&mut runs, &mut buf, bold > 0);
                     flush(&mut blocks, &mut runs, in_li);
-                    if let Some(poster) = attr(tag, "poster").map(|s| decode(&s)).and_then(|s| valid_http_url(&s)) {
-                        blocks.push(Block::Image(poster));
+                    push_clip(&mut blocks, clip.take(), align);
+                    if !closing {
+                        let url = |name| attr(tag, name).map(|s| decode(&s)).and_then(|s| valid_http_url(&s));
+                        clip = Some((url("poster"), url("src").filter(|u| is_mp4(u)), size(tag)));
+                    }
+                }
+                "source" => {
+                    if let Some((_, mp4 @ None, _)) = &mut clip {
+                        *mp4 = attr(tag, "src").map(|s| decode(&s)).and_then(|s| valid_http_url(&s)).filter(|u| is_mp4(u));
                     }
                 }
                 _ => {}
@@ -179,6 +255,7 @@ pub fn parse(html: &str) -> Vec<Block> {
     }
     push_text(&mut runs, &mut buf, bold > 0);
     flush(&mut blocks, &mut runs, in_li);
+    push_clip(&mut blocks, clip, boxes.last().and_then(|b| b.1));
     blocks
 }
 
@@ -204,8 +281,58 @@ mod tests {
     }
 
     #[test]
-    fn parses_video_poster_as_image() {
-        let b = parse(r#"<p>Intro</p><video autoplay muted loop poster="https://shared.akamai.steamstatic.com/clip.jpg"><source src="https://shared.akamai.steamstatic.com/clip.mp4" type="video/mp4"></video><video poster="javascript:alert(1)"></video>"#);
-        assert_eq!(b, vec![Block::Paragraph(vec![("Intro".into(), false)]), Block::Image("https://shared.akamai.steamstatic.com/clip.jpg".into())]);
+    fn parses_looping_clips() {
+        // As Steam writes them (sizes without quotes, WebM first).
+        let b = parse(
+            r#"<p>Intro</p><p style="text-align: center"><span><video class="bb_img" autoplay muted loop playsinline poster="https://shared.akamai.steamstatic.com/clip.poster.avif?t=1" width=610 height=180 ><source src="https://shared.akamai.steamstatic.com/clip.webm?t=1" type="video/webm; codecs=vp9"><source src="https://shared.akamai.steamstatic.com/clip.mp4?t=1" type="video/mp4"></video></span></p><p>Outro</p>"#,
+        );
+        assert_eq!(
+            b,
+            vec![
+                Block::Paragraph(vec![("Intro".into(), false)]),
+                Block::Aligned(
+                    Align::Center,
+                    Box::new(Block::Clip {
+                        mp4: "https://shared.akamai.steamstatic.com/clip.mp4?t=1".into(),
+                        poster: Some("https://shared.akamai.steamstatic.com/clip.poster.avif?t=1".into()),
+                        size: Some((610, 180)),
+                    }),
+                ),
+                Block::Paragraph(vec![("Outro".into(), false)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn pictures_go_where_the_author_put_them() {
+        let img = |n: &str| format!(r#"<img src="https://a.example/{n}.png" />"#);
+        let html = [
+            format!(r#"<p class="bb_paragraph" >{}</p>"#, img("plain")),
+            format!(r#"<p class="bb_paragraph" style="text-align: center"><span>{}</span></p>"#, img("center")),
+            img("after"),
+            format!(r#"<p style="color: red; TEXT-ALIGN:right">{}"#, img("right")),
+            format!(r#"<p>{}</p>"#, img("next")),
+            format!(r#"<div style="text-align: center"><p>{}</p><p style="text-align: left">{}</p></div>"#, img("inherits"), img("left")),
+        ]
+        .concat();
+        let sides: Vec<(String, Option<Align>)> = parse(&html)
+            .into_iter()
+            .map(|b| match b {
+                Block::Aligned(a, inner) => (*inner, Some(a)),
+                b => (b, None),
+            })
+            .map(|(b, a)| match b {
+                Block::Image(u) => (u.trim_start_matches("https://a.example/").trim_end_matches(".png").to_string(), a),
+                b => panic!("{b:?}"),
+            })
+            .collect();
+        let expected = [("plain", None), ("center", Some(Align::Center)), ("after", None), ("right", Some(Align::Right)), ("next", None), ("inherits", Some(Align::Center)), ("left", None)];
+        assert_eq!(sides, expected.map(|(n, a)| (n.to_string(), a)));
+    }
+
+    #[test]
+    fn a_clip_that_cannot_play_is_its_poster() {
+        let b = parse(r#"<video poster="https://a.example/p.jpg"><source src="https://a.example/c.webm"></video><video poster="javascript:alert(1)"><source src="file:///c.mp4"></video>"#);
+        assert_eq!(b, vec![Block::Image("https://a.example/p.jpg".into())]);
     }
 }

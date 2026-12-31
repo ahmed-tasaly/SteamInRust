@@ -56,6 +56,10 @@ pub struct Prefs {
     pub toast_friend_online: bool,
     #[serde(default)]
     pub toast_friend_game: bool,
+    /// Dock the chat panel on the right side of the Friends & Chat window
+    /// (friends list on the left) instead of the default left side (#316).
+    #[serde(default)]
+    pub chat_on_right: bool,
     /// Offline mode was on at exit: start offline again, like Steam.
     pub wants_offline: bool,
     /// Start in offline mode by itself when Steam can't be reached.
@@ -105,6 +109,9 @@ pub struct Prefs {
     /// Hide bell notifications at or before this Unix timestamp ("Clear all").
     #[serde(default)]
     pub cleared_notifications_at: u64,
+    /// The header's sections in the order the user dragged them into, by
+    /// page; empty until then (each look has its own order).
+    pub section_order: Vec<String>,
 }
 
 /// `--offscreen`: keep the window far off the screen (previews and
@@ -211,6 +218,7 @@ impl Default for Prefs {
             toast_notifications: true,
             toast_friend_online: false,
             toast_friend_game: false,
+            chat_on_right: false,
             wants_offline: false,
             auto_offline: false,
             favorite_friends: Vec::new(),
@@ -234,6 +242,7 @@ impl Default for Prefs {
             client_look_started: false,
             fps_corner: Default::default(),
             cleared_notifications_at: 0,
+            section_order: Vec::new(),
         }
     }
 }
@@ -418,6 +427,7 @@ impl SteamApp {
             toast_notifications: prefs.toast_notifications,
             toast_friend_online: prefs.toast_friend_online,
             toast_friend_game: prefs.toast_friend_game,
+            chat_on_right: prefs.chat_on_right,
             tray_icon: prefs.tray_icon,
             show_in_dock: prefs.show_in_dock,
             start_big_picture: prefs.bigpicture_start,
@@ -502,7 +512,7 @@ impl SteamApp {
             friends_window: Default::default(),
             links: crate::links::listen(cc.egui_ctx.clone()),
             launch_popup: None,
-            launch_only: link.as_deref().is_some_and(|l| matches!(crate::links::parse(l), Some(crate::links::Link::Run(_)))),
+            launch_only: link.as_deref().is_some_and(|l| matches!(crate::links::parse(l), Some(crate::links::Link::Run(_, _)))),
             pending_links: link.into_iter().collect(),
             hidden: false,
             launch_question: None,
@@ -668,6 +678,14 @@ impl SteamApp {
                         }
                     }
                 }
+                // Longer than other pop-ups: there's something to do about it.
+                Event::SignInNotCancelled { account } => self.toasts.push(Toast {
+                    title: i18n::t!("{account} is removed, but its sign-in is still active at Steam", account = account).into(),
+                    body: i18n::t!("SteamInRust couldn't cancel it. To cancel it yourself, remove this PC under Authorized devices on Steam's website.").into(),
+                    until: now + 20.0,
+                    avatar: None,
+                    report_error: None,
+                }),
                 // Store actions that failed (they used to be silent).
                 Event::StoreError(e) => self.toast(now, i18n::tr_dyn(e), ""),
                 // Chat results worth a word.
@@ -710,9 +728,20 @@ impl SteamApp {
                 }
                 Event::AccountInfo { .. } => self.saved = client::store::load(),
                 Event::GameStarted { app_id } => {
-                    self.overlay.game_started(*app_id, self.prefs.overlay_enabled);
+                    let official = matches!(self.state.launch_modes.get(app_id), Some(client::LaunchMode::OfficialSteam { .. }));
+                    // OfficialSteam (VAC) games run Valve's own overlay on Shift+Tab;
+                    // grabbing it too opens two overlays and unhides the main window (#354).
+                    self.overlay.game_started(*app_id, self.prefs.overlay_enabled && !official);
                     if let Some(p) = self.launch_popup.as_mut().filter(|p| p.app_id == *app_id) {
                         p.stage = crate::launch_popup::Stage::Running(now);
+                    }
+                }
+                Event::GameOverlay { dialog, target, .. } => {
+                    let target_id = target.parse::<u64>().unwrap_or(0);
+                    if dialog == "user:steamid" && target_id != 0 {
+                        actions.push(Action::Navigate { page: "profile".into(), arg: Some(target.clone()) });
+                    } else {
+                        self.overlay.open_dialog(dialog, target_id);
                     }
                 }
                 Event::GameStopped { .. } => {
@@ -882,8 +911,12 @@ impl SteamApp {
                     if let Err(msg) = client::safe_connect_args(&connect) {
                         self.toast(now, i18n::t!("Something went wrong"), i18n::tr_dyn(&msg));
                     } else if self.overlay.game.is_some_and(|(id, _)| id == app_id) {
-                        // A second copy would just fight the first one.
-                        self.toast(now, i18n::tr("The game is already running"), i18n::tr("Join from the game's own menu."));
+                        if !connect.is_empty() {
+                            self.client.send(Command::JoinRunningGame { app_id, friend: 0, connect });
+                        } else {
+                            // A second copy would just fight the first one.
+                            self.toast(now, i18n::tr("The game is already running"), i18n::tr("Join from the game's own menu."));
+                        }
                     } else if let Some(g) = self.local.games.iter().find(|g| g.app_id == app_id) {
                         self.launch_popup = Some(crate::launch_popup::LaunchPopup::new(app_id, g.name.clone(), now));
                         self.client.send(Command::Launch { app_id, install_dir: g.install_dir.clone(), args: client::LaunchArgs::connect(connect) });
@@ -912,12 +945,17 @@ impl SteamApp {
     /// event loop and gives up), so this brings the main window back first;
     /// the other window opens on the next frame.
     pub(crate) fn can_open_window(&mut self, ctx: &egui::Context, id: egui::ViewportId) -> bool {
-        if !self.hidden || ctx.input(|i| i.raw.viewports.contains_key(&id)) {
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let exists = ctx.input(|i| i.raw.viewports.contains_key(&id));
+        if (!self.hidden && !minimized) || exists {
             return true;
         }
-        // Shown but not focused, so macOS stays on the game's space.
+        // Shown (and unminimized) without focusing, so macOS stays on the game's space.
         self.hidden = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        if minimized {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        }
         ctx.request_repaint();
         false
     }
@@ -997,7 +1035,7 @@ impl SteamApp {
                 continue;
             }
             // Starting a game only needs the small "Launching…" window.
-            if !matches!(crate::links::parse(&l), Some(Link::Run(_))) {
+            if !matches!(crate::links::parse(&l), Some(Link::Run(_, _))) {
                 self.show_window(ctx);
             }
             self.pending_links.push(l);
@@ -1013,10 +1051,10 @@ impl SteamApp {
             let nav = |page: &str, arg: Option<String>| Action::Navigate { page: page.into(), arg };
             match crate::links::parse(&raw) {
                 // A non-Steam game: the library knows how to start it.
-                Some(Link::Run(id)) if id & 0x8000_0000 != 0 => actions.push(nav("library", Some(format!("play:{id}")))),
+                Some(Link::Run(id, _)) if id & 0x8000_0000 != 0 => actions.push(nav("library", Some(format!("play:{id}")))),
                 // The demo never starts anything: it asks the sample Steam
                 // Cloud question a real launch can ask.
-                Some(Link::Run(id)) if self.demo_events.is_some() && self.state.app_name(id).is_some() => {
+                Some(Link::Run(id, _)) if self.demo_events.is_some() && self.state.app_name(id).is_some() => {
                     let now = ctx.input(|i| i.time);
                     let name = self.state.app_name(id).unwrap_or_default().to_string();
                     self.launch_popup = Some(crate::launch_popup::LaunchPopup::new(id, name, now));
@@ -1025,18 +1063,30 @@ impl SteamApp {
                         ctx.request_repaint_after(std::time::Duration::from_millis(30));
                     }
                 }
-                Some(Link::Run(id)) => match self.local.games.iter().find(|g| g.app_id == id) {
-                    Some(g) => {
-                        let now = ctx.input(|i| i.time);
-                        self.launch_popup = Some(crate::launch_popup::LaunchPopup::new(id, g.name.clone(), now));
-                        self.client.send(Command::Launch { app_id: id, install_dir: g.install_dir.clone(), args: client::LaunchArgs::default() });
+                Some(Link::Run(id, extra)) => {
+                    if let Some(connect) = extra.filter(|s| !s.is_empty()) {
+                        actions.push(Action::JoinGame { app_id: id, connect });
+                    } else {
+                        match self.local.games.iter().find(|g| g.app_id == id) {
+                            Some(g) => {
+                                let now = ctx.input(|i| i.time);
+                                self.launch_popup = Some(crate::launch_popup::LaunchPopup::new(id, g.name.clone(), now));
+                                self.client.send(Command::Launch { app_id: id, install_dir: g.install_dir.clone(), args: client::LaunchArgs::default() });
+                            }
+                            // Not installed: the install dialog needs the window.
+                            None => {
+                                self.show_window(ctx);
+                                actions.push(nav("library", Some(format!("install:{id}"))));
+                            }
+                        }
                     }
-                    // Not installed: the install dialog needs the window.
-                    None => {
-                        self.show_window(ctx);
-                        actions.push(nav("library", Some(format!("install:{id}"))));
+                }
+                Some(Link::JoinLobby(id, lobby, friend)) => {
+                    actions.push(Action::JoinGame { app_id: id, connect: format!("+connect_lobby {lobby}") });
+                    if friend != 0 {
+                        let _ = friend;
                     }
-                },
+                }
                 Some(Link::Install(id)) => actions.push(nav("library", Some(format!("install:{id}")))),
                 Some(Link::Uninstall(id)) => actions.push(nav("library", Some(format!("uninstall:{id}")))),
                 Some(Link::Validate(id)) => actions.push(nav("library", Some(format!("verify:{id}")))),
@@ -1513,6 +1563,7 @@ impl eframe::App for SteamApp {
             self.prefs.toast_notifications = f.toast_notifications;
             self.prefs.toast_friend_online = f.toast_friend_online;
             self.prefs.toast_friend_game = f.toast_friend_game;
+            self.prefs.chat_on_right = f.chat_on_right;
             self.prefs.fps_corner = f.fps_corner;
             if self.prefs.overlay_hotkey != f.overlay_hotkey || self.prefs.screenshot_hotkey != f.screenshot_hotkey {
                 self.prefs.overlay_hotkey = f.overlay_hotkey.clone();
@@ -1679,9 +1730,9 @@ impl eframe::App for SteamApp {
 
 impl SteamApp {
     /// What the user picked about the app's look: the theme, their accent
-    /// colors and roundness, and the interface size.
+    /// colors and roundness, the interface size, and the sections' order.
     fn look_key(&self) -> String {
-        format!("{:?}|{:?}|{}|{}", self.prefs.skin, self.prefs.previous_skin, self.prefs.zoom, self.prefs.new_look_offered)
+        format!("{:?}|{:?}|{}|{}|{:?}", self.prefs.skin, self.prefs.previous_skin, self.prefs.zoom, self.prefs.new_look_offered, self.prefs.section_order)
     }
 
     /// Save the settings right away once a change to the look settles
@@ -1778,13 +1829,7 @@ impl SteamApp {
             };
             let (dx, dy) = (axis(delta.x), axis(delta.y));
             if dx != 0.0 || dy != 0.0 {
-                raw_input.events.push(egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: egui::vec2(dx, dy),
-                    modifiers: egui::Modifiers::NONE,
-                    phase: egui::TouchPhase::Move,
-                    source: egui::MouseWheelSource::Trackpad,
-                });
+                raw_input.events.push(autoscroll_event(egui::vec2(dx, dy)));
             }
         }
     }
@@ -1799,6 +1844,18 @@ impl SteamApp {
         painter.text(anchor + egui::vec2(0.0, -9.0), egui::Align2::CENTER_CENTER, ui::icons::CARET_UP, ui::widgets::font(9.0), t.text_dim);
         painter.text(anchor + egui::vec2(0.0, 9.0), egui::Align2::CENTER_CENTER, ui::icons::CARET_DOWN, ui::widgets::font(9.0), t.text_dim);
         ctx.request_repaint();
+    }
+}
+
+/// One frame of middle-click autoscroll. It counts as a wheel: egui lets a
+/// trackpad pull a page past its ends, and holds it there.
+fn autoscroll_event(delta: egui::Vec2) -> egui::Event {
+    egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta,
+        modifiers: egui::Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
     }
 }
 
@@ -1871,6 +1928,32 @@ mod scroll_speed_tests {
             }
             assert!((pixels - super::WHEEL_NOTCH).abs() < 0.5, "{pixels} pixels at zoom {zoom}");
         }
+    }
+
+    #[test]
+    fn autoscroll_stops_at_both_ends_of_the_page() {
+        let ctx = egui::Context::default();
+        let (mut top, mut bottom) = (0.0_f32, 0.0_f32);
+        for frame in 0..240 {
+            // Down for two seconds, then up for two.
+            let dy = if frame < 120 { -40.0 } else { 40.0 };
+            let input = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0))),
+                time: Some(f64::from(frame) / 60.0),
+                events: vec![Event::PointerMoved(egui::pos2(200.0, 150.0)), super::autoscroll_event(vec2(0.0, dy))],
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                let out = egui::ScrollArea::vertical().show(ui, |ui| ui.allocate_space(vec2(300.0, 1000.0)));
+                let past = out.state.overscroll().y;
+                (top, bottom) = (top.min(past), bottom.max(past));
+                if frame == 119 {
+                    assert!(out.state.clamped_offset().y > 600.0, "it scrolled");
+                }
+            })
+            .drop_without_applying_deltas();
+        }
+        assert_eq!((top, bottom), (0.0, 0.0));
     }
 
     /// One wheel notch in `viewport_id` with the speed set to 2.5x.
@@ -1981,6 +2064,17 @@ mod prefs_tests {
         let again = ron::ser::to_string(&prefs).unwrap();
         assert!(!again.contains("legacy"), "{again}");
         assert!(again.contains("skin"));
+    }
+
+    /// The order the header's sections were dragged into is there after a
+    /// restart, and settings from before it load with the usual order.
+    #[test]
+    fn the_order_of_the_sections_is_saved() {
+        let mut prefs = Prefs::default();
+        prefs.section_order = vec!["library".into(), "store".into()];
+        assert_eq!(prefs.clone_for_test().section_order, prefs.section_order);
+        let old: Prefs = ron::from_str("(zoom:1.25)").unwrap();
+        assert!(old.section_order.is_empty());
     }
 }
 

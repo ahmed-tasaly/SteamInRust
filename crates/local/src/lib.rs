@@ -75,15 +75,37 @@ pub fn default_steam_root() -> Option<PathBuf> {
 fn windows_registry_path() -> Option<PathBuf> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = std::process::Command::new("reg")
-        .args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let line = text.lines().find(|l| l.contains("SteamPath"))?;
-    let value = line.split("REG_SZ").nth(1)?.trim();
-    Some(PathBuf::from(value.replace('/', "\\")))
+    let candidates = [
+        (r"HKCU\Software\Valve\Steam", "SteamPath"),
+        (r"HKLM\SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
+        (r"HKLM\SOFTWARE\Valve\Steam", "InstallPath"),
+    ];
+    for (key, value_name) in candidates {
+        let Ok(out) = std::process::Command::new("reg")
+            .args(["query", key, "/v", value_name])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let Some(line) = text.lines().find(|l| l.contains(value_name)) else { continue };
+        let value = line
+            .split("REG_EXPAND_SZ")
+            .nth(1)
+            .or_else(|| line.split("REG_SZ").nth(1))
+            .map(str::trim);
+        if let Some(v) = value.filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(v.replace('/', "\\"));
+            if p.join("steamapps").is_dir() || p.join("steam.exe").is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
 }
 
 fn read_vdf(path: &Path) -> Result<vdf::Obj> {
@@ -467,6 +489,29 @@ pub fn playtime(root: &Path, account_id: u32) -> HashMap<AppId, Usage> {
         .collect()
 }
 
+/// Per-app launch options from `userdata/<account>/config/localconfig.vdf`.
+pub fn launch_options(root: &Path, account_id: u32) -> HashMap<AppId, String> {
+    let path = root
+        .join("userdata")
+        .join(account_id.to_string())
+        .join("config")
+        .join("localconfig.vdf");
+    let Ok(doc) = read_vdf(&path) else { return HashMap::new() };
+    let Some(apps) = doc.path(&["UserLocalConfigStore", "Software", "Valve", "Steam", "apps"])
+    else {
+        return HashMap::new();
+    };
+    apps.iter()
+        .filter_map(|(id, v)| {
+            let opts = v.as_obj()?.str("LaunchOptions")?.trim();
+            if opts.is_empty() {
+                return None;
+            }
+            Some((id.parse().ok()?, opts.to_string()))
+        })
+        .collect()
+}
+
 /// Open a folder in the system file browser.
 pub fn open_folder(path: &Path) {
     if let Err(e) = open::that_detached(path) {
@@ -575,5 +620,42 @@ mod tests {
             assert!(validate_common_child(&common, &bad).is_err(), "accepted {bad:?}");
         }
         assert!(validate_common_child(&common, &common.join("ValidGame")).is_ok());
+    }
+
+    #[test]
+    fn reads_launch_options_from_localconfig() {
+        let root = std::env::temp_dir().join(format!("sir-local-opts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cfg = root.join("userdata").join("42").join("config");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(
+            cfg.join("localconfig.vdf"),
+            r#"
+"UserLocalConfigStore"
+{
+    "Software"
+    {
+        "Valve"
+        {
+            "Steam"
+            {
+                "apps"
+                {
+                    "730" { "LaunchOptions" "-novid -vulkan" }
+                    "440" { "LaunchOptions" "   " }
+                    "570" { "Playtime" "120" }
+                }
+            }
+        }
+    }
+}
+"#,
+        )
+        .unwrap();
+        let opts = launch_options(&root, 42);
+        assert_eq!(opts.get(&730).map(String::as_str), Some("-novid -vulkan"));
+        assert!(!opts.contains_key(&440));
+        assert!(!opts.contains_key(&570));
+        let _ = fs::remove_dir_all(&root);
     }
 }

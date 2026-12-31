@@ -75,11 +75,11 @@ pub(super) fn layout(ui: &mut Ui, t: &Theme, title: &str, right: impl FnOnce(&mu
             let line = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), t.px(42.0)));
             right(&mut ui.new_child(UiBuilder::new().max_rect(line).layout(Layout::right_to_left(Align::Center))));
             ui.spacing_mut().item_spacing.y = t.px(6.0);
-            // Sliders: a round knob on a line that is blue up to it.
+            // Sliders: a round knob on a line that is highlighted up to it.
+            // Keep `selection.bg_fill` translucent so text selection inside Settings stays readable.
             let v = ui.visuals_mut();
             v.slider_trailing_fill = true;
             v.handle_shape = egui::style::HandleShape::Circle;
-            v.selection.bg_fill = t.accent;
             v.widgets.inactive.bg_fill = t.surface_hover;
             body(ui);
         });
@@ -289,6 +289,7 @@ pub(super) fn account(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, reveal: &mut bool) 
 
     let gap = t.px(9.0);
     let inset = t.px(9.0);
+    super::search::reveal(ui, t!("Account details"));
     let (tiles, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.px(115.0)), Sense::hover());
     let width = (tiles.width() - inset - gap * 2.0) / 3.0;
     for (n, (icon, label, about)) in [
@@ -351,6 +352,7 @@ pub(super) fn account(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, reveal: &mut bool) 
         Some(Ok(_)) => t!("No phone number"),
         _ => "…",
     };
+    super::search::reveal(ui, t!("Phone Number"));
     row(ui, t, t!("Phone Number"), "", Some((phone, t.text_dim)), |ui| {
         if button(ui, t, t!("Manage phone number")) {
             super::web("https://store.steampowered.com/phone/manage");
@@ -373,6 +375,7 @@ pub(super) fn account(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, reveal: &mut bool) 
         }
     });
     let id = format!("{} · {}", ctx.state.steam_id, ctx.state.country);
+    super::search::reveal(ui, t!("Steam ID"));
     row(ui, t, t!("Steam ID"), "", Some((&id, t.text_dim)), |ui| {
         if button(ui, t, t!("Sign out")) {
             ctx.send(Command::LogOut);
