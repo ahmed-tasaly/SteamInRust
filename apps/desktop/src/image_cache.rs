@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Pictures older than this are checked again (in the background).
 const FRESH_FOR: Duration = Duration::from_secs(3 * 24 * 60 * 60);
@@ -27,13 +28,20 @@ const PARALLEL: usize = 16;
 
 #[derive(Clone)]
 enum Entry {
-    Pending,
+    /// Request generation, pass number, and time when this pending request was last asked for.
+    Pending { token: u64, pass: u64, asked: Instant },
     /// The bytes, their type, and when they were last asked for.
-    Ready(Bytes, Option<String>, std::time::Instant),
+    Ready(Bytes, Option<String>, Instant),
     /// The error, and when. Errors starting with [`ui::widgets::GONE`] are
     /// final (the picture doesn't exist); others are asked again later.
-    Failed(String, std::time::Instant),
+    Failed(String, Instant),
 }
+
+/// A pending download is cancelled if the UI moved on several passes and this
+/// much time elapsed without asking for it again (scrolled past). Checking both
+/// avoids ever cancelling a visible image while the app sits idle.
+const STALE_PENDING: Duration = Duration::from_millis(400);
+const STALE_PASSES: u64 = 4;
 
 /// Downloaded bytes nobody asked for in this long are dropped (the file is
 /// on disk). A picture that finished downloading after you'd left its page
@@ -76,7 +84,9 @@ pub struct ImageCache {
     http: reqwest::Client,
     slots: Arc<Gate>,
     entries: Arc<Mutex<HashMap<String, Entry>>>,
-    swept: Mutex<std::time::Instant>,
+    pass: Arc<AtomicU64>,
+    next_gen: AtomicU64,
+    swept: Mutex<Instant>,
 }
 
 /// Lets `n` downloads run at once; the others wait, and a freed slot goes to
@@ -171,9 +181,10 @@ impl ImageCache {
         // Keep the folder under its limit (in the background, at start).
         let trim_dir = dir.clone();
         rt.spawn_blocking(move || trim(&trim_dir));
-        ctx.add_bytes_loader(Arc::new(Self { dir, rt, http, slots: Gate::new(PARALLEL), entries: Default::default(), swept: Mutex::new(std::time::Instant::now()) }));
+        let pass = Arc::new(AtomicU64::new(0));
+        ctx.add_bytes_loader(Arc::new(Self { dir, rt, http, slots: Gate::new(PARALLEL), entries: Default::default(), pass: pass.clone(), next_gen: AtomicU64::new(1), swept: Mutex::new(Instant::now()) }));
         // Still pictures decoded at the size they're drawn at (sized_images.rs).
-        crate::sized_images::SizedLoader::install(ctx);
+        crate::sized_images::SizedLoader::install_with_pass(ctx, pass);
         // Pictures on the graphics card, freed when no longer drawn.
         crate::texture_cache::TextureCache::install(ctx);
     }
@@ -203,26 +214,34 @@ impl BytesLoader for ImageCache {
         if let Err(err) = validate_image_url(uri) {
             return Err(LoadError::Loading(format!("{}{err}", ui::widgets::GONE)));
         }
+        let now_pass = self.pass.load(Ordering::Relaxed);
+        let now = Instant::now();
         let found = {
             let mut entries = self.entries.lock().unwrap();
-            if let Some(Entry::Ready(_, _, asked)) = entries.get_mut(uri) {
-                *asked = std::time::Instant::now();
+            match entries.get_mut(uri) {
+                Some(Entry::Pending { pass: p, asked, .. }) => {
+                    *p = now_pass;
+                    *asked = now;
+                }
+                Some(Entry::Ready(_, _, asked)) => *asked = now,
+                _ => {}
             }
             entries.get(uri).cloned()
         };
         match found {
-            Some(Entry::Pending) => return Ok(BytesPoll::Pending { size: None }),
+            Some(Entry::Pending { .. }) => return Ok(BytesPoll::Pending { size: None }),
             Some(Entry::Ready(bytes, mime, _)) => return Ok(BytesPoll::Ready { size: None, bytes, mime }),
             // A hiccup: asked for again a little later, it's tried again.
             Some(Entry::Failed(err, at)) if err.starts_with(ui::widgets::GONE) || at.elapsed() < RETRY_AFTER => return Err(LoadError::Loading(err)),
             _ => {}
         }
-        self.entries.lock().unwrap().insert(uri.to_string(), Entry::Pending);
+        let my_gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
+        self.entries.lock().unwrap().insert(uri.to_string(), Entry::Pending { token: my_gen, pass: now_pass, asked: now });
         let (uri, ctx) = (uri.to_string(), ctx.clone());
         let path = self.dir.join(Self::key(&uri));
-        let (http, slots, entries) = (self.http.clone(), self.slots.clone(), self.entries.clone());
+        let (http, slots, entries, pass) = (self.http.clone(), self.slots.clone(), self.entries.clone(), self.pass.clone());
         self.rt.spawn(async move {
-            let done = |e: Entry| {
+            let done = |e: Entry, is_revalidation: bool| {
                 if let Entry::Failed(err, _) = &e {
                     // Expected 404/gone responses from fallback probes (e.g. legacy library_600x900.jpg) stay at debug level.
                     if err.starts_with(ui::widgets::GONE) {
@@ -236,23 +255,32 @@ impl BytesLoader for ImageCache {
                         }
                     }
                 }
-                entries.lock().unwrap().insert(uri.clone(), e);
-                ctx.request_repaint();
+                if commit_if_owner(&entries, &uri, my_gen, is_revalidation, pass.load(Ordering::Relaxed), e) {
+                    ctx.request_repaint();
+                }
             };
-            let failed = |err: String| Entry::Failed(err, std::time::Instant::now());
+            let failed = |err: String| Entry::Failed(err, Instant::now());
             // 1. A saved copy shows right away (even if it's old, or offline).
             // One that isn't a picture (cut short, or an error page) is fetched again.
             let saved = std::fs::read(&path).ok().filter(|b| looks_like_picture(b));
             let meta = read_meta(&path);
+            let is_revalidation = saved.is_some();
             if let Some(bytes) = &saved {
-                done(Entry::Ready(Bytes::from(bytes.clone()), meta.mime.clone(), std::time::Instant::now()));
+                done(Entry::Ready(Bytes::from(bytes.clone()), meta.mime.clone(), Instant::now()), false);
                 if age(&path).is_some_and(|a| a < FRESH_FOR) {
                     // Touch-free: fresh enough, nothing else to do.
                     return;
                 }
             }
+            // Bail out if the user already scrolled past (or a newer request replaced us).
+            if cancel_if_stale(&entries, &uri, my_gen, is_revalidation, pass.load(Ordering::Relaxed)) {
+                return;
+            }
             // 2. Download, or revalidate an old copy.
             let mut slot = Some(slots.acquire().await);
+            if cancel_if_stale(&entries, &uri, my_gen, is_revalidation, pass.load(Ordering::Relaxed)) {
+                return;
+            }
             let request = || {
                 let mut req = http.get(&uri);
                 if saved.is_some() {
@@ -269,7 +297,13 @@ impl BytesLoader for ImageCache {
             // server, with a pause (without holding a download slot).
             let mut attempt = 1;
             let sent = loop {
+                if cancel_if_stale(&entries, &uri, my_gen, is_revalidation, pass.load(Ordering::Relaxed)) {
+                    return;
+                }
                 let r = request().await;
+                if cancel_if_stale(&entries, &uri, my_gen, is_revalidation, pass.load(Ordering::Relaxed)) {
+                    return;
+                }
                 let again = match &r {
                     Err(e) => e.is_timeout() || e.is_connect() || e.is_request() || e.is_body(),
                     Ok(resp) => resp.status().is_server_error() || resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS,
@@ -279,6 +313,9 @@ impl BytesLoader for ImageCache {
                 }
                 drop(slot.take());
                 tokio::time::sleep(Duration::from_millis(700 * 2u64.pow(attempt))).await;
+                if cancel_if_stale(&entries, &uri, my_gen, is_revalidation, pass.load(Ordering::Relaxed)) {
+                    return;
+                }
                 slot = Some(slots.acquire().await);
                 attempt += 1;
             };
@@ -298,6 +335,9 @@ impl BytesLoader for ImageCache {
                     }
                 }
                 Ok(resp) if resp.status().is_success() => {
+                    if cancel_if_stale(&entries, &uri, my_gen, is_revalidation, pass.load(Ordering::Relaxed)) {
+                        return;
+                    }
                     let header = |name| resp.headers().get(name).and_then(|v: &reqwest::header::HeaderValue| v.to_str().ok()).map(String::from);
                     let meta = Meta { mime: header(reqwest::header::CONTENT_TYPE), etag: header(reqwest::header::ETAG), last_modified: header(reqwest::header::LAST_MODIFIED) };
                     match read_image_bytes(resp).await {
@@ -307,17 +347,17 @@ impl BytesLoader for ImageCache {
                                 let _ = std::fs::rename(&tmp, &path);
                                 let _ = std::fs::write(path.with_extension("json"), serde_json::to_string(&meta).unwrap_or_default());
                             }
-                            done(Entry::Ready(Bytes::from(bytes), meta.mime, std::time::Instant::now()));
+                            done(Entry::Ready(Bytes::from(bytes), meta.mime, Instant::now()), is_revalidation);
                         }
-                        Err(e) if saved.is_none() => done(failed(e)),
+                        Err(e) if saved.is_none() => done(failed(e), false),
                         Err(_) => {}
                     }
                 }
                 Ok(resp) if saved.is_none() => {
                     let gone = if final_status(resp.status()) { ui::widgets::GONE } else { "" };
-                    done(failed(format!("{gone}HTTP {}", resp.status())));
+                    done(failed(format!("{gone}HTTP {}", resp.status())), false);
                 }
-                Err(e) if saved.is_none() => done(failed(e.to_string())),
+                Err(e) if saved.is_none() => done(failed(e.to_string()), false),
                 // Offline or the server hiccuped: keep showing the saved copy.
                 _ => {}
             }
@@ -334,16 +374,76 @@ impl BytesLoader for ImageCache {
     }
 
     fn end_pass(&self, _pass: u64) {
+        self.pass.fetch_add(1, Ordering::Relaxed);
         let mut swept = self.swept.lock().unwrap();
         if swept.elapsed() < Duration::from_secs(5) {
             return;
         }
-        *swept = std::time::Instant::now();
+        *swept = Instant::now();
         drop_unclaimed(&mut self.entries.lock().unwrap(), UNCLAIMED_FOR);
     }
 
     fn byte_size(&self) -> usize {
         self.entries.lock().unwrap().values().map(|e| if let Entry::Ready(b, ..) = e { b.len() } else { 0 }).sum()
+    }
+}
+
+/// Commit `e` only if this request still owns the entry. Returns `true`
+/// when a repaint should be requested.
+fn commit_if_owner(
+    entries: &Mutex<HashMap<String, Entry>>,
+    uri: &str,
+    my_gen: u64,
+    is_revalidation: bool,
+    now_pass: u64,
+    e: Entry,
+) -> bool {
+    let mut map = entries.lock().unwrap();
+    if is_revalidation {
+        let Some(Entry::Ready(_, _, asked)) = map.get(uri) else {
+            return false;
+        };
+        let repaint = asked.elapsed() <= STALE_PENDING;
+        map.insert(uri.to_string(), e);
+        return repaint;
+    }
+    let Some(Entry::Pending { token: g, pass: p, asked }) = map.get(uri) else {
+        return false;
+    };
+    if *g != my_gen {
+        return false;
+    }
+    let repaint = !(now_pass.saturating_sub(*p) >= STALE_PASSES && asked.elapsed() > STALE_PENDING);
+    map.insert(uri.to_string(), e);
+    repaint
+}
+
+/// Remove a stale pending entry owned by `my_gen` so scrolling back later
+/// re-requests it, and return `true` when the download/revalidation should stop.
+fn cancel_if_stale(
+    entries: &Mutex<HashMap<String, Entry>>,
+    uri: &str,
+    my_gen: u64,
+    is_revalidation: bool,
+    now_pass: u64,
+) -> bool {
+    let mut map = entries.lock().unwrap();
+    if is_revalidation {
+        return match map.get(uri) {
+            Some(Entry::Ready(_, _, asked)) => asked.elapsed() > STALE_PENDING,
+            _ => true,
+        };
+    }
+    match map.get(uri) {
+        Some(Entry::Pending { token: g, pass: p, asked }) if *g == my_gen => {
+            if now_pass.saturating_sub(*p) >= STALE_PASSES && asked.elapsed() > STALE_PENDING {
+                map.remove(uri);
+                true
+            } else {
+                false
+            }
+        }
+        _ => true,
     }
 }
 
@@ -388,11 +488,36 @@ mod unclaimed_tests {
         let old = std::time::Instant::now() - Duration::from_secs(60);
         entries.insert("https://x/late.jpg".to_string(), Entry::Ready(Bytes::from(vec![0u8; 1024]), None, old));
         entries.insert("https://x/fresh.jpg".to_string(), Entry::Ready(Bytes::from(vec![0u8; 1024]), None, std::time::Instant::now()));
-        entries.insert("https://x/loading.jpg".to_string(), Entry::Pending);
+        entries.insert("https://x/loading.jpg".to_string(), Entry::Pending { token: 1, pass: 0, asked: std::time::Instant::now() });
         drop_unclaimed(&mut entries, UNCLAIMED_FOR);
         let mut left: Vec<&String> = entries.keys().collect();
         left.sort();
         assert_eq!(left, ["https://x/fresh.jpg", "https://x/loading.jpg"]);
+    }
+
+    #[test]
+    fn stale_pending_is_cancelled_only_after_new_passes_and_delay() {
+        let entries = Mutex::new(HashMap::new());
+        let old = Instant::now() - Duration::from_secs(1);
+        entries.lock().unwrap().insert("https://x/idle.jpg".to_string(), Entry::Pending { token: 1, pass: 10, asked: old });
+        entries.lock().unwrap().insert("https://x/scrolled.jpg".to_string(), Entry::Pending { token: 2, pass: 10, asked: old });
+        entries.lock().unwrap().insert("https://x/fresh.jpg".to_string(), Entry::Pending { token: 3, pass: 14, asked: Instant::now() });
+        // App idle (same pass): never cancel even after 1s.
+        assert!(!cancel_if_stale(&entries, "https://x/idle.jpg", 1, false, 10));
+        // Wrong generation cannot cancel or remove a newer pending request.
+        assert!(cancel_if_stale(&entries, "https://x/fresh.jpg", 99, false, 14));
+        assert!(entries.lock().unwrap().contains_key("https://x/fresh.jpg"));
+        // Scrolled past (4+ passes and >400ms): cancel and remove.
+        assert!(cancel_if_stale(&entries, "https://x/scrolled.jpg", 2, false, 14));
+        assert!(!entries.lock().unwrap().contains_key("https://x/scrolled.jpg"));
+        // Freshly asked on current pass: keep.
+        assert!(!cancel_if_stale(&entries, "https://x/fresh.jpg", 3, false, 14));
+        // Old generation cannot overwrite a newer pending request on completion.
+        assert!(!commit_if_owner(&entries, "https://x/fresh.jpg", 99, false, 14, Entry::Failed("late error".into(), Instant::now())));
+        assert!(matches!(entries.lock().unwrap().get("https://x/fresh.jpg"), Some(Entry::Pending { token: 3, .. })));
+        // Matching generation commits cleanly.
+        assert!(commit_if_owner(&entries, "https://x/fresh.jpg", 3, false, 14, Entry::Failed("real error".into(), Instant::now())));
+        assert!(matches!(entries.lock().unwrap().get("https://x/fresh.jpg"), Some(Entry::Failed(e, _)) if e == "real error"));
     }
 }
 
