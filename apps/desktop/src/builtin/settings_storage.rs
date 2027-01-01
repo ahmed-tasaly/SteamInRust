@@ -1,5 +1,8 @@
 //! Installed game sizes and dates from the last local library scan.
 
+#[path = "settings_storage_client.rs"]
+mod client_page;
+
 use egui::Ui;
 use i18n::t;
 use model::{AppId, InstalledGame};
@@ -20,6 +23,7 @@ pub(super) struct Storage {
     folder: Option<PathBuf>,
     order: Order,
     selected: BTreeSet<AppId>,
+    page: client_page::Page,
 }
 
 impl Storage {

@@ -231,6 +231,7 @@ impl Library {
 
     /// One game: its icon and name, and what it's doing after the name.
     fn client_row(&mut self, ui: &mut Ui, t: &Theme, ctx: &Ctx, e: &Entry) {
+        let outdated = e.installed.is_some_and(|g| self.needs_update(ctx, g));
         let (id, c) = (e.app_id, &t.components.game_row);
         let selected = self.selected == Some(id);
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), t.px(ROW)), Sense::click());
@@ -254,13 +255,19 @@ impl Library {
             _ if playing => (t!("Running").to_string(), t.in_game),
             Setup::Downloading(d) if d.paused => (t!("Paused").to_string(), busy),
             Setup::Downloading(d) => (format!("{:.0}%", d.fraction() * 100.0), busy),
+            Setup::Queued if outdated => (t!("Update Queued").to_string(), t.accent),
             Setup::Queued => (t!("Download Queued").to_string(), busy),
+            _ if outdated => (t!("Update Required").to_string(), t.accent),
             // Games you can play stand out from the others.
             _ if ready(e) && !selected => (String::new(), t.text),
             _ => (String::new(), look.text),
         };
         let name = if doing.is_empty() { e.name.to_string() } else { format!("{} - {doing}", e.name) };
-        line_of_text(ui, pos2(rect.left() + t.px(49.0), y), &name, font(t, c, 13.0), color, rect.width() - t.px(60.0));
+        let room = rect.width() - t.px(if outdated { 80.0 } else { 60.0 });
+        line_of_text(ui, pos2(rect.left() + t.px(49.0), y), &name, font(t, c, 13.0), color, room);
+        if outdated {
+            w::icon_centered(ui.painter(), pos2(rect.right() - t.px(16.0), y), icons::DOWNLOAD, t.px(14.0), t.accent);
+        }
         self.game_menu(t, &resp, id, e.installed.is_some(), playing);
         if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
             self.selected = Some(id);
