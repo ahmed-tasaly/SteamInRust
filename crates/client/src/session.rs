@@ -473,6 +473,12 @@ struct Online {
     /// shown at start-up). Installs wait for it: the saved depot info may be
     /// out of date.
     apps_fresh: bool,
+    /// The account's licenses (package, token) and when each came, kept to
+    /// ask Steam again for new builds while the app stays open.
+    licenses: Vec<(u32, u64)>,
+    license_dates: HashMap<u32, u64>,
+    /// When the library was last asked for.
+    library_checked: std::time::Instant,
     /// Games whose files are being verified, with the check's progress.
     verifying: HashMap<AppId, std::sync::Arc<local::manage::Progress>>,
     limit_kbps: u64,
@@ -615,6 +621,9 @@ async fn online(
         launch_tx: None,
         downloads_restored: false,
         apps_fresh: false,
+        licenses: Vec::new(),
+        license_dates: Default::default(),
+        library_checked: std::time::Instant::now(),
         verifying: HashMap::new(),
         active: None,
         limit_kbps: 0,
@@ -1872,6 +1881,9 @@ async fn online(
                     }
                 }
                 st.keep_update_hours(sink, &dl_tx);
+                if st.link == Link::Online && st.apps_fresh && st.library_checked.elapsed() > LIBRARY_RECHECK {
+                    st.load_library(sink, &apps_tx, true);
+                }
                 if st.cache_dirty && st.cache_saved.elapsed() > Duration::from_secs(60) {
                     st.save_cache();
                 }
@@ -1880,6 +1892,10 @@ async fn online(
         let _ = &quiet_tx;
     }
 }
+
+/// How often the library is asked for again, to notice game updates released
+/// while the app is open.
+const LIBRARY_RECHECK: Duration = Duration::from_secs(30 * 60);
 
 /// Wait until `at` (forever when `None`; the branch is disabled then anyway).
 async fn sleep_until(at: Option<tokio::time::Instant>) {
@@ -2077,6 +2093,23 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 impl Online {
+    /// Ask Steam what the licenses hold; the answer arrives on `apps_tx`.
+    /// A `recheck` that fails stays quiet: the library on screen still works.
+    fn load_library(&mut self, sink: &Sink, apps_tx: &mpsc::UnboundedSender<Vec<OwnedApp>>, recheck: bool) {
+        self.library_checked = std::time::Instant::now();
+        let (conn, tx, sink) = (self.conn.clone(), apps_tx.clone(), sink.clone());
+        let (licenses, dates) = (self.licenses.clone(), self.license_dates.clone());
+        tokio::spawn(async move {
+            match pics::resolve(&conn, &licenses, &dates).await {
+                Ok(apps) => {
+                    let _ = tx.send(apps);
+                }
+                Err(e) if recheck => tracing::warn!("couldn't check for game updates: {e}"),
+                Err(e) => sink(Event::Error(format!("Could not load library: {e}"))),
+            }
+        });
+    }
+
     /// Returns `Some` when the server ends the session.
     fn handle(
         &mut self,
@@ -2094,15 +2127,9 @@ impl Online {
                     .collect();
                 let dates = list.licenses.iter().map(|l| (l.package_id(), u64::from(l.time_created()))).collect();
                 sink(Event::Licenses { count: licenses.len() });
-                let (conn, tx, sink) = (self.conn.clone(), apps_tx.clone(), sink.clone());
-                tokio::spawn(async move {
-                    match pics::resolve(&conn, &licenses, &dates).await {
-                        Ok(apps) => {
-                            let _ = tx.send(apps);
-                        }
-                        Err(e) => sink(Event::Error(format!("Could not load library: {e}"))),
-                    }
-                });
+                self.licenses = licenses;
+                self.license_dates = dates;
+                self.load_library(sink, apps_tx, false);
             }
             emsg::CLIENT_FRIENDS_LIST => {
                 let list: CMsgClientFriendsList = p.body()?;

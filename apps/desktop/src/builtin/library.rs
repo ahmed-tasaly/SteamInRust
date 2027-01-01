@@ -1285,6 +1285,8 @@ impl Library {
             return;
         }
         let Some(apps) = ctx.state.apps.as_ref() else { return };
+        // Updated since: the next build queues again.
+        self.auto_queued.retain(|id| ctx.local.games.iter().any(|g| g.app_id == *id && g.state == model::InstallState::UpdateRequired));
         let due: Vec<(AppId, std::path::PathBuf)> = ctx
             .local
             .games

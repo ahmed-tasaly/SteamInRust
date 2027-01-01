@@ -108,6 +108,12 @@ fn missing_steamclient(_: bool) -> &'static str {
 /// Is the program 64-bit? `None` if it isn't there (or isn't a program).
 fn exe_bitness(path: &Path) -> Option<bool> {
     if cfg!(windows) {
+        // Some games start through a script (tModLoader: start-tModLoader.bat).
+        // It has no bitness of its own: count it as 64-bit, the launch puts
+        // both DLLs in place for whatever it starts.
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd")) {
+            return path.is_file().then_some(true);
+        }
         return pe_is_64bit(path);
     }
     // macOS and Linux games are 64-bit (Apple dropped 32-bit programs).
@@ -239,7 +245,9 @@ pub fn anti_cheat_for(app: &OwnedApp, install_dir: &Path, os: &str) -> Option<St
     if std::fs::read_dir(install_dir).is_err() {
         return Some("unknown (install folder unreadable)".into());
     }
-    scan_markers(install_dir, 3).map(String::from)
+    // Unreal games keep it in `Game/<Project>/Binaries/Win64/<anti-cheat>`
+    // (Delta Force's AntiCheatExpert), four folders down.
+    scan_markers(install_dir, 5).map(String::from)
 }
 
 fn scan_markers(dir: &Path, depth: u32) -> Option<&'static str> {
@@ -1835,6 +1843,28 @@ mod steam_drm_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_game_started_by_a_script_still_gets_steam() {
+        let dir = std::env::temp_dir().join(format!("sir-script-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bat = dir.join("start-Game.bat");
+        assert_eq!(exe_bitness(&bat), None);
+        std::fs::write(&bat, "@echo off").unwrap();
+        assert_eq!(exe_bitness(&bat), Some(true));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn anti_cheat_of_an_unreal_game_is_found() {
+        let dir = std::env::temp_dir().join(format!("sir-unreal-ac-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Game/Project/Binaries/Win64/AntiCheatExpert")).unwrap();
+        assert_eq!(scan_markers(&dir, 5), Some("Anti-Cheat Expert"));
+        assert_eq!(anti_cheat_for(&OwnedApp::default(), &dir, "windows"), Some("Anti-Cheat Expert".into()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
 
     #[test]
     fn steam_closes_only_after_no_game_has_run_for_a_while() {
