@@ -295,8 +295,12 @@ fn mark_done(ids: impl IntoIterator<Item = String>) {
     let mut done = load_done();
     done.extend(ids);
     if let Ok(json) = serde_json::to_string(&done) {
-        let _ = std::fs::create_dir_all(crate::store::config_dir());
-        let _ = std::fs::write(done_path(), json);
+        if let Err(e) = std::fs::create_dir_all(crate::store::config_dir()) {
+            tracing::warn!("failed to create config dir for installscripts: {e}");
+        }
+        if let Err(e) = std::fs::write(done_path(), json) {
+            tracing::warn!("failed to write installscripts state: {e}");
+        }
     }
 }
 

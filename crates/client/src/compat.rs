@@ -96,8 +96,12 @@ static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
 
 /// The saved choices (defaults if there are none yet).
 pub fn load() -> Config {
+    if let Some(cfg) = CONFIG.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return cfg.clone();
+    }
+    let loaded: Config = std::fs::read_to_string(config_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let mut cached = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
-    cached.get_or_insert_with(|| std::fs::read_to_string(config_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()).clone()
+    cached.get_or_insert(loaded).clone()
 }
 
 pub fn save(cfg: &Config) -> Result<(), String> {
@@ -133,20 +137,35 @@ pub enum Blocker {
 
 /// What [`runners`] found last, and when.
 static FOUND: Mutex<Option<(Instant, Vec<Runner>)>> = Mutex::new(None);
+static SCANNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn scan_now() -> Vec<Runner> {
+    scan(&search_roots(), std::env::var_os("STEAMINRUST_WINE").map(PathBuf::from))
+}
 
 /// Runners on this computer, best first (CrossOver, then Wine builds).
-/// Looked up again at most every 30 seconds; [`rescan`] forces it.
+/// Looked up again at most every 30 seconds in the background; [`rescan`] forces it.
 pub fn runners() -> Vec<Runner> {
+    use std::sync::atomic::Ordering;
     if !SUPPORTED {
         return Vec::new();
     }
-    let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, list)) = found.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(30)) {
-        let _ = at;
-        return list.clone();
+    let cached = {
+        let found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
+        found.as_ref().map(|(at, list)| (at.elapsed() < Duration::from_secs(30), list.clone()))
+    };
+    if let Some((fresh, list)) = cached {
+        if !fresh && SCANNING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            let _ = std::thread::Builder::new().name("compat-scan".into()).spawn(|| {
+                let list = scan_now();
+                *FOUND.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), list));
+                SCANNING.store(false, Ordering::Release);
+            });
+        }
+        return list;
     }
-    let list = scan(&search_roots(), std::env::var_os("STEAMINRUST_WINE").map(PathBuf::from));
-    *found = Some((Instant::now(), list.clone()));
+    let list = scan_now();
+    *FOUND.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), list.clone()));
     list
 }
 
@@ -353,7 +372,7 @@ impl WineInstall {
     }
 
     pub fn finished(&self) -> Option<Result<(), String>> {
-        self.result.lock().unwrap().clone()
+        self.result.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -364,7 +383,7 @@ pub async fn install_wine(progress: std::sync::Arc<WineInstall>) -> Result<(), S
     if r.is_err() {
         let _ = std::fs::remove_file(runners_dir().join(".wine-download.tar.xz"));
     }
-    *progress.result.lock().unwrap() = Some(r.clone());
+    *progress.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.clone());
     if r.is_ok() {
         rescan();
     }

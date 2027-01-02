@@ -121,7 +121,9 @@ pub async fn send(conn: &Connection, me: SteamId, group: u64, room: u64, text: &
 
 /// Mark a room read up to `time`.
 pub fn ack(conn: &Connection, group: u64, room: u64, time: u32) {
-    let _ = conn.notify_service("ChatRoom.AckChatMessage#1", &CChatRoomAckChatMessageNotification { chat_group_id: Some(group), chat_id: Some(room), timestamp: Some(time) });
+    if let Err(e) = conn.notify_service("ChatRoom.AckChatMessage#1", &CChatRoomAckChatMessageNotification { chat_group_id: Some(group), chat_id: Some(room), timestamp: Some(time) }) {
+        tracing::warn!("failed to ack chat message in group {group} room {room}: {e}");
+    }
 }
 
 /// A live message pushed by Steam.

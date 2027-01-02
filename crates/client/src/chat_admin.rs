@@ -212,13 +212,18 @@ pub async fn run(conn: Connection, web: Option<Result<Arc<Web>, String>>, me: St
         AdminOp::Rename { name } => call!(conn, "RenameChatRoomGroup", CChatRoomRenameChatRoomGroupResponse, CChatRoomRenameChatRoomGroupRequest { chat_group_id: g, name: Some(name.clone()) }),
         AdminOp::SetTagline { tagline } => call!(conn, "SetChatRoomGroupTagline", CChatRoomSetChatRoomGroupTaglineResponse, CChatRoomSetChatRoomGroupTaglineRequest { chat_group_id: g, tagline: Some(tagline.clone()) }),
         AdminOp::SetAvatar { path } => match web {
-            Some(Ok(w)) => match std::fs::read(path) {
-                Ok(bytes) => match upload_image(&w, &bytes, &path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "icon.png".into())).await {
-                    Ok(sha) => call!(conn, "SetChatRoomGroupAvatar", CChatRoomSetChatRoomGroupAvatarResponse, CChatRoomSetChatRoomGroupAvatarRequest { chat_group_id: g, avatar_sha: Some(sha) }),
-                    Err(e) => Err(e),
-                },
-                Err(e) => Err(err(e)),
-            },
+            Some(Ok(w)) => {
+                let read_path = path.clone();
+                let bytes_res = tokio::task::spawn_blocking(move || std::fs::read(&read_path)).await;
+                match bytes_res {
+                    Ok(Ok(bytes)) => match upload_image(&w, &bytes, &path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "icon.png".into())).await {
+                        Ok(sha) => call!(conn, "SetChatRoomGroupAvatar", CChatRoomSetChatRoomGroupAvatarResponse, CChatRoomSetChatRoomGroupAvatarRequest { chat_group_id: g, avatar_sha: Some(sha) }),
+                        Err(e) => Err(e),
+                    },
+                    Ok(Err(e)) => Err(err(e)),
+                    Err(e) => Err(err(e)),
+                }
+            }
             Some(Err(e)) => Err(e),
             None => Err("Not signed in on the web".into()),
         },
@@ -288,10 +293,14 @@ async fn delete(conn: &Connection, me: SteamId, group: u64) -> Result<(), String
         return Err("Only the owner can delete a group chat".into());
     }
     for l in &a.links {
-        let _ = call!(conn, "DeleteInviteLink", CChatRoomDeleteInviteLinkResponse, CChatRoomDeleteInviteLinkRequest { chat_group_id: Some(group), invite_code: Some(l.code.clone()) });
+        if let Err(e) = call!(conn, "DeleteInviteLink", CChatRoomDeleteInviteLinkResponse, CChatRoomDeleteInviteLinkRequest { chat_group_id: Some(group), invite_code: Some(l.code.clone()) }) {
+            tracing::warn!("DeleteInviteLink failed for group {group}: {e}");
+        }
     }
     for i in &a.invited {
-        let _ = call!(conn, "RevokeInviteToGroup", CChatRoomRevokeInviteResponse, CChatRoomRevokeInviteRequest { chat_group_id: Some(group), steamid: Some(i.steam_id) });
+        if let Err(e) = call!(conn, "RevokeInviteToGroup", CChatRoomRevokeInviteResponse, CChatRoomRevokeInviteRequest { chat_group_id: Some(group), steamid: Some(i.steam_id) }) {
+            tracing::warn!("RevokeInviteToGroup failed for group {group}: {e}");
+        }
     }
     for m in a.members.iter().filter(|m| m.steam_id != me) {
         call!(conn, "KickUserFromGroup", CChatRoomKickUserResponse, CChatRoomKickUserRequest { chat_group_id: Some(group), steamid: Some(m.steam_id), expiration: Some(now()) })?;
@@ -306,7 +315,9 @@ async fn create(conn: &Connection, name: &str, invite: &[SteamId]) -> Result<Cha
     let r: CChatRoomCreateChatRoomGroupResponse = conn.call("ChatRoom.CreateChatRoomGroup#1", &req).await.map_err(err)?;
     let id = r.chat_group_id();
     if !name.trim().is_empty() {
-        let _ = call!(conn, "SaveChatRoomGroup", CChatRoomSaveChatRoomGroupResponse, CChatRoomSaveChatRoomGroupRequest { chat_group_id: Some(id), name: Some(name.to_string()) });
+        if let Err(e) = call!(conn, "SaveChatRoomGroup", CChatRoomSaveChatRoomGroupResponse, CChatRoomSaveChatRoomGroupRequest { chat_group_id: Some(id), name: Some(name.to_string()) }) {
+            tracing::warn!("SaveChatRoomGroup failed for group {id}: {e}");
+        }
     }
     let mut g = group_from_state(id, &r.state.unwrap_or_default());
     if g.name.is_empty() {

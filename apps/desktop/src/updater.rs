@@ -107,8 +107,13 @@ fn load() -> Settings {
 }
 
 fn save(s: &Settings) {
-    if let Ok(text) = serde_json::to_string_pretty(s) {
-        let _ = write_atomic_private(&client::store::config_dir(), "updater.json", text.as_bytes());
+    match serde_json::to_string_pretty(s) {
+        Ok(text) => {
+            if let Err(e) = write_atomic_private(&client::store::config_dir(), "updater.json", text.as_bytes()) {
+                tracing::warn!("updater: failed to save settings: {e}");
+            }
+        }
+        Err(e) => tracing::warn!("updater: failed to serialize settings: {e}"),
     }
 }
 
@@ -238,7 +243,7 @@ fn is_dev_build() -> bool {
 
 pub fn tick(app: &mut SteamApp, ctx: &egui::Context) {
     let state = STATE.clone();
-    let mut g = state.lock().unwrap();
+    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
     // Dev builds only check when asked (Settings > Check for updates).
     let due = !is_dev_build() && g.last_check.is_none_or(|t| t.elapsed() > EVERY);
     if due {
@@ -246,7 +251,7 @@ pub fn tick(app: &mut SteamApp, ctx: &egui::Context) {
         g.last_check = Some(Instant::now());
         drop(g);
         check(ctx.clone(), false);
-        g = state.lock().unwrap();
+        g = state.lock().unwrap_or_else(|e| e.into_inner());
     }
     // Ready: offer a restart once per version.
     if let Status::Ready(r, _, _) = &g.status {
@@ -265,7 +270,8 @@ pub fn tick(app: &mut SteamApp, ctx: &egui::Context) {
 /// Look for a new release; with `manual` the result is always shown.
 pub fn check(ctx: egui::Context, manual: bool) {
     let state = STATE.clone();
-    if let Ok(mut g) = state.lock() {
+    {
+        let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
         // Asked from a menu: the window shows the check, then its result.
         if manual {
             g.open = true;
@@ -280,7 +286,7 @@ pub fn check(ctx: egui::Context, manual: bool) {
     }
     std::thread::spawn(move || {
         let result = block_on(latest());
-        let mut g = state.lock().unwrap();
+        let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
         // Asked for while a background check was running: this is the answer.
         let manual = manual || g.open;
         g.status = match result {
@@ -319,7 +325,8 @@ pub fn check(ctx: egui::Context, manual: bool) {
 
 fn download(ctx: egui::Context, r: Release) {
     let state = STATE.clone();
-    if let Ok(mut g) = state.lock() {
+    {
+        let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(g.status, Status::Downloading(..)) {
             return;
         }
@@ -328,13 +335,12 @@ fn download(ctx: egui::Context, r: Release) {
     std::thread::spawn(move || {
         let (s2, c2, r2) = (state.clone(), ctx.clone(), r.clone());
         let progress = move |f: f32| {
-            if let Ok(mut g) = s2.lock() {
-                g.status = Status::Downloading(r2.clone(), f);
-            }
+            let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
+            g.status = Status::Downloading(r2.clone(), f);
             c2.request_repaint();
         };
         let result = block_on(fetch_setup(&r, progress));
-        let mut g = state.lock().unwrap();
+        let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
         g.status = match result {
             Ok((path, sha256)) => {
                 g.settings.pending = Some(PendingUpdate { version: r.version.clone(), path: path.clone(), sha256: sha256.clone() });
@@ -350,8 +356,8 @@ fn download(ctx: egui::Context, r: Release) {
     });
 }
 
-fn block_on<T>(f: impl std::future::Future<Output = T>) -> T {
-    tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime").block_on(f)
+fn block_on<T>(f: impl std::future::Future<Output = Result<T, String>>) -> Result<T, String> {
+    tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("runtime: {e}"))?.block_on(f)
 }
 
 fn http() -> reqwest::Client {
@@ -668,32 +674,52 @@ async fn fetch_setup(r: &Release, progress: impl Fn(f32)) -> Result<(PathBuf, St
         })
         .filter(|h| is_valid_sha256(h))
         .ok_or_else(|| t!("The release has no checksums; not installing it.").to_string())?;
-    let dir = update_dir();
-    if let Some(parent) = dir.parent() {
-        ensure_private_dir(parent).map_err(|e| e.to_string())?;
+
+    enum Prepared {
+        Ready(PathBuf),
+        NeedDownload { path: PathBuf, part: PathBuf },
     }
-    ensure_private_dir(&dir).map_err(|e| e.to_string())?;
-    clean_update_dir(Some(&r.setup_name));
-    let path = dir.join(&r.setup_name);
-    if let Ok(meta) = std::fs::symlink_metadata(&path) {
-        if meta.file_type().is_symlink() {
-            return Err("refusing symlink update path".into());
+    let setup_name = r.setup_name.clone();
+    let want_pre = want.clone();
+    let prepared = tokio::task::spawn_blocking(move || -> Result<Prepared, String> {
+        let dir = update_dir();
+        if let Some(parent) = dir.parent() {
+            ensure_private_dir(parent).map_err(|e| e.to_string())?;
         }
-        if meta.is_file() {
-            if sha256_regular_nofollow(&path).is_some_and(|got| ct_eq_hex(&got, &want)) {
-                tracing::info!("update download: already downloaded and checked");
-                progress(1.0);
-                return Ok((path, want));
+        ensure_private_dir(&dir).map_err(|e| e.to_string())?;
+        clean_update_dir(Some(&setup_name));
+        let path = dir.join(&setup_name);
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() {
+                return Err("refusing symlink update path".into());
             }
-            let _ = std::fs::remove_file(&path);
+            if meta.is_file() {
+                if sha256_regular_nofollow(&path).is_some_and(|got| ct_eq_hex(&got, &want_pre)) {
+                    return Ok(Prepared::Ready(path));
+                }
+                let _ = std::fs::remove_file(&path);
+            }
         }
-    }
-    let part = dir.join(format!("{}.part", r.setup_name));
-    if let Ok(meta) = std::fs::symlink_metadata(&part) {
-        if meta.file_type().is_symlink() {
-            return Err("refusing symlink partial update path".into());
+        let part = dir.join(format!("{setup_name}.part"));
+        if let Ok(meta) = std::fs::symlink_metadata(&part) {
+            if meta.file_type().is_symlink() {
+                return Err("refusing symlink partial update path".into());
+            }
         }
-    }
+        Ok(Prepared::NeedDownload { path, part })
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let (path, part) = match prepared {
+        Prepared::Ready(path) => {
+            tracing::info!("update download: already downloaded and checked");
+            progress(1.0);
+            return Ok((path, want));
+        }
+        Prepared::NeedDownload { path, part } => (path, part),
+    };
+
     let download = http_download();
     // A dropped connection resumes from what's on disk, a few times; after
     // that the error is shown and the .part file stays for the next try.
@@ -711,26 +737,39 @@ async fn fetch_setup(r: &Release, progress: impl Fn(f32)) -> Result<(PathBuf, St
             }
         }
     }
-    if !sha256_regular_nofollow(&part).is_some_and(|got| ct_eq_hex(&got, &want)) {
-        let _ = std::fs::remove_file(&part);
-        return Err(t!("The download was damaged (checksum mismatch). Try again later.").to_string());
-    }
-    std::fs::rename(&part, &path).map_err(|e| e.to_string())?;
+    let want_post = want.clone();
+    let path_post = path.clone();
+    let mismatch_msg = t!("The download was damaged (checksum mismatch). Try again later.").to_string();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        if !sha256_regular_nofollow(&part).is_some_and(|got| ct_eq_hex(&got, &want_post)) {
+            let _ = std::fs::remove_file(&part);
+            return Err(mismatch_msg);
+        }
+        std::fs::rename(&part, &path_post).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     Ok((path, want))
 }
 
 /// Download `url` into `part`, continuing after what's already there.
 async fn fetch_part(client: &reqwest::Client, url: &str, part: &std::path::Path, progress: &impl Fn(f32)) -> Result<(), String> {
-    use std::io::Write;
-    let have = match std::fs::symlink_metadata(part) {
-        Ok(m) if m.file_type().is_symlink() => return Err("refusing symlink partial update path".into()),
-        Ok(m) => m.len(),
-        Err(_) => 0,
-    };
-    if have > MAX_INSTALLER_BYTES {
-        let _ = std::fs::remove_file(part);
-        return Err("partial update exceeds maximum size".into());
-    }
+    let part_owned = part.to_path_buf();
+    let have = tokio::task::spawn_blocking(move || -> Result<u64, String> {
+        let have = match std::fs::symlink_metadata(&part_owned) {
+            Ok(m) if m.file_type().is_symlink() => return Err("refusing symlink partial update path".into()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        };
+        if have > MAX_INSTALLER_BYTES {
+            let _ = std::fs::remove_file(&part_owned);
+            return Err("partial update exceeds maximum size".into());
+        }
+        Ok(have)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
     let mut req = client.get(url);
     if have > 0 {
         req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
@@ -744,48 +783,67 @@ async fn fetch_part(client: &reqwest::Client, url: &str, part: &std::path::Path,
     if total > MAX_INSTALLER_BYTES {
         return Err("update exceeds 512 MiB limit".into());
     }
-    if !resumed {
-        if let Ok(m) = std::fs::symlink_metadata(part) {
-            if m.file_type().is_symlink() {
-                return Err("refusing symlink partial update path".into());
+
+    let part_open = part.to_path_buf();
+    let mut file = tokio::task::spawn_blocking(move || -> Result<std::fs::File, String> {
+        if !resumed {
+            if let Ok(m) = std::fs::symlink_metadata(&part_open) {
+                if m.file_type().is_symlink() {
+                    return Err("refusing symlink partial update path".into());
+                }
+                let _ = std::fs::remove_file(&part_open);
             }
-            let _ = std::fs::remove_file(part);
         }
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    if resumed {
-        opts.write(true).append(true);
-    } else {
-        opts.create_new(true).write(true);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-        #[cfg(target_os = "macos")]
-        opts.custom_flags(0x0100); // O_NOFOLLOW on macOS without adding libc dependency
-    }
-    let mut file = opts.open(part).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let lm = std::fs::symlink_metadata(part).map_err(|e| e.to_string())?;
-        let fm = file.metadata().map_err(|e| e.to_string())?;
-        if lm.file_type().is_symlink() || !fm.is_file() || lm.dev() != fm.dev() || lm.ino() != fm.ino() {
-            return Err("refusing non-regular or symlinked partial update path".into());
+        let mut opts = std::fs::OpenOptions::new();
+        if resumed {
+            opts.write(true).append(true);
+        } else {
+            opts.create_new(true).write(true);
         }
-        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-    }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+            #[cfg(target_os = "macos")]
+            opts.custom_flags(0x0100); // O_NOFOLLOW on macOS without adding libc dependency
+        }
+        let file = opts.open(&part_open).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let lm = std::fs::symlink_metadata(&part_open).map_err(|e| e.to_string())?;
+            let fm = file.metadata().map_err(|e| e.to_string())?;
+            if lm.file_type().is_symlink() || !fm.is_file() || lm.dev() != fm.dev() || lm.ino() != fm.ino() {
+                return Err("refusing non-regular or symlinked partial update path".into());
+            }
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(file)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
     let mut done = start;
     while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
         done = done.saturating_add(chunk.len() as u64);
         if done > MAX_INSTALLER_BYTES {
             return Err("update exceeds 512 MiB limit".into());
         }
-        file.write_all(&chunk).map_err(|e| e.to_string())?;
+        file = tokio::task::spawn_blocking(move || -> Result<std::fs::File, String> {
+            use std::io::Write;
+            file.write_all(&chunk).map_err(|e| e.to_string())?;
+            Ok(file)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         progress(done as f32 / total.max(1) as f32);
     }
-    file.flush().map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        use std::io::Write;
+        file.flush().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     if total > start && done < total {
         return Err("the download ended early".into());
     }
@@ -807,7 +865,7 @@ fn restart_to_update(app: &mut SteamApp, ctx: &egui::Context, setup: &std::path:
 /// The update window: what's new, and install now or later.
 fn window(app: &mut SteamApp, ctx: &egui::Context) {
     let t = app.prefs.theme.clone();
-    let status = STATE.lock().unwrap().status.clone();
+    let status = STATE.lock().unwrap_or_else(|e| e.into_inner()).status.clone();
     let (release, ready) = match &status {
         Status::Available(r) | Status::Downloading(r, _) | Status::DownloadFailed(r, _) => (r.clone(), None),
         Status::Ready(r, p, sha) => (r.clone(), Some((p.clone(), sha.clone()))),
@@ -838,12 +896,12 @@ fn window(app: &mut SteamApp, ctx: &egui::Context) {
                 });
             });
             if close {
-                STATE.lock().unwrap().open = false;
+                STATE.lock().unwrap_or_else(|e| e.into_inner()).open = false;
             }
             return;
         }
         _ => {
-            STATE.lock().unwrap().open = false;
+            STATE.lock().unwrap_or_else(|e| e.into_inner()).open = false;
             return;
         }
     };
@@ -933,7 +991,7 @@ fn window(app: &mut SteamApp, ctx: &egui::Context) {
         });
     });
     if close {
-        STATE.lock().unwrap().open = false;
+        STATE.lock().unwrap_or_else(|e| e.into_inner()).open = false;
     }
 }
 
@@ -998,7 +1056,7 @@ fn plain(s: &str) -> String {
 pub fn settings_ui(ui: &mut Ui, t: &Theme) {
     let state = STATE.clone();
     let (status, mut auto) = {
-        let g = state.lock().unwrap();
+        let g = state.lock().unwrap_or_else(|e| e.into_inner());
         (g.status.clone(), g.settings.auto)
     };
     w::card(t).show(ui, |ui| {
@@ -1026,12 +1084,12 @@ pub fn settings_ui(ui: &mut Ui, t: &Theme) {
                 check(ui.ctx().clone(), true);
             }
             if matches!(status, Status::Available(_) | Status::Ready(..) | Status::DownloadFailed(..)) && crate::client_look::action(ui, t, None, t!("Show"), w::Kind::Ghost, w::Size::Sm).clicked() {
-                state.lock().unwrap().open = true;
+                state.lock().unwrap_or_else(|e| e.into_inner()).open = true;
             }
         });
         ui.add_space(4.0);
         if w::check(ui, t, &mut auto, t!("Download updates automatically and install them on restart")).changed() {
-            let mut g = state.lock().unwrap();
+            let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
             g.settings.auto = auto;
             save(&g.settings);
         }

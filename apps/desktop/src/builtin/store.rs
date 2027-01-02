@@ -854,7 +854,9 @@ impl Extension for Store {
                 self.itad_key = k;
             } else if !saved.itad_key.is_empty() {
                 // Migrate legacy plaintext key into OS keyring.
-                let _ = client::store::save_app_secret("itad-key", Some(&saved.itad_key));
+                if !client::store::save_app_secret("itad-key", Some(&saved.itad_key)) {
+                    tracing::warn!("failed to migrate itad-key to OS keyring");
+                }
                 self.itad_key = saved.itad_key;
             }
         } else if let Ok(h) = serde_json::from_str(data) {

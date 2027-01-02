@@ -179,7 +179,10 @@ impl Library {
         });
         ui.add_space(t.spacing.sm);
         let width = ui.available_width() - t.spacing.sm;
-        w::search(ui, t, &mut self.search, t!("Search games"), width);
+        let search_resp = w::search(ui, t, &mut self.search, t!("Search games"), width);
+        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
+            search_resp.request_focus();
+        }
         ui.add_space(t.spacing.sm);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(t.spacing.sm - 2.0, t.spacing.sm - 2.0);
@@ -191,6 +194,19 @@ impl Library {
             }
         });
         ui.add_space(t.spacing.md);
+    }
+
+    /// Whether any search query or filter is currently active.
+    fn has_active_filters(&self) -> bool {
+        !self.search.is_empty() || self.adv.count() > 0 || self.recent || self.filter != Filter::All
+    }
+
+    /// Reset all search and filter controls.
+    fn clear_filters(&mut self) {
+        self.search.clear();
+        self.adv = Default::default();
+        self.recent = false;
+        self.filter = Filter::All;
     }
 
     // ---------- the game list beside the page ----------
@@ -216,6 +232,17 @@ impl Library {
                     w::skeleton(ui, t, Rect::from_min_size(r.min + vec2(13.0, 6.0), Vec2::splat(21.0)), t.corner_small());
                     w::skeleton(ui, t, Rect::from_min_size(r.min + vec2(44.0, 10.0), vec2(80.0 + (i * 37 % 90) as f32, 12.0)), t.corner_small());
                 }
+            } else if items.is_empty() {
+                ui.add_space(t.spacing.xl);
+                ui.vertical_centered(|ui| {
+                    ui.label(w::body_s(t, t!("No games match"), t.text_faint));
+                    if self.has_active_filters() {
+                        ui.add_space(t.spacing.sm);
+                        if w::button(ui, t, Some(icons::X), t!("Clear filters"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                            self.clear_filters();
+                        }
+                    }
+                });
             } else {
                 if self.sort != Sort::Name {
                     items.sort_by_cached_key(|e| e.name.to_lowercase());
@@ -451,6 +478,17 @@ impl Library {
     /// What the page shows: a game, a tab's overview or the library home in
     /// the chosen view.
     pub(super) fn main(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+        if self.selected.is_some()
+            && !self.filters_open
+            && self.naming.is_none()
+            && self.install_dialog.is_none()
+            && self.props.is_none()
+            && self.adding.is_none()
+            && !ui.ctx().wants_keyboard_input()
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.selected = None;
+        }
         match (self.selected, self.tab) {
             (Some(id), _) if is_shortcut(id) => self.shortcut_page(id, ui, t, ctx),
             (Some(id), _) => self.game_page(id, ui, t, ctx),
@@ -522,8 +560,16 @@ impl Library {
             if items.is_empty() {
                 if state.apps.is_none() {
                     w::loading(ui, t, t!("Loading your library…"));
-                } else {
+                } else if self.has_active_filters() {
                     w::empty(ui, t, icons::SEARCH, t!("No games match"), t!("Try a different search or filter."));
+                    ui.add_space(t.spacing.md);
+                    ui.vertical_centered(|ui| {
+                        if w::button(ui, t, Some(icons::X), t!("Clear filters"), w::Kind::Secondary, w::Size::Md).clicked() {
+                            self.clear_filters();
+                        }
+                    });
+                } else {
+                    w::empty(ui, t, icons::BOOKS, t!("No games yet"), t!("Games you own or add appear here."));
                 }
                 return;
             }
@@ -549,13 +595,22 @@ impl Library {
         let gap = if cols > 1 { ((avail - cols as f32 * size.x) / (cols - 1) as f32).clamp(min_gap, size.x * 0.4) } else { min_gap };
         // Measure card total height once using the cached card layout size plus spacing.
         let card_h = size.y + t.spacing.xs + t.typography.body_m.size * 1.35 + t.spacing.xs;
+        let (compat_cfg, compat_runners) = if model::THIS_OS != "windows" {
+            (Some(client::compat::load()), Some(client::compat::runners()))
+        } else {
+            (None, None)
+        };
         for row in items.chunks(cols) {
             let row_rect = egui::Rect::from_min_size(ui.cursor().min, vec2(avail, card_h));
             if ui.is_rect_visible(row_rect) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
                     for e in row {
-                        self.card(ui, t, ctx, e, size.x);
+                        let badge = match (&compat_cfg, &compat_runners) {
+                            (Some(cfg), Some(runners)) => compat_badge(t, e, cfg, runners),
+                            _ => None,
+                        };
+                        self.card(ui, t, ctx, e, size.x, badge);
                     }
                 });
             } else {
@@ -566,7 +621,7 @@ impl Library {
     }
 
     /// A game's card with its hover strip: Play (or Install…), last played, time played.
-    fn card(&mut self, ui: &mut Ui, t: &Theme, ctx: &Ctx, e: &Entry, width: f32) {
+    fn card(&mut self, ui: &mut Ui, t: &Theme, ctx: &Ctx, e: &Entry, width: f32, badge: Option<(&'static str, egui::Color32, String)>) {
         let id = e.app_id;
         let action = self.main_action(ctx, id);
         let (icon, tip, act) = match action {
@@ -580,7 +635,13 @@ impl Library {
         };
         let last = self.last_played(e).map(ui::date);
         let played = self.minutes_played(e).filter(|m| *m > 0).map(ui::playtime);
-        let info = w::TileInfo { action: icon, action_tip: tip, last_played: last.as_deref(), playtime: played.as_deref() };
+        let info = w::TileInfo {
+            action: icon,
+            action_tip: tip,
+            last_played: last.as_deref(),
+            playtime: played.as_deref(),
+            badge: badge.as_ref().map(|(l, c, tip)| (*l, *c, tip.as_str())),
+        };
         let (r, clicked) = w::game_card_info(ui, t, &shortcuts::capsule(id), &shortcuts::header(id), e.name, ready(e), width, &info);
         self.game_menu(t, &r, id, e.installed.is_some(), ctx.state.playing == Some(id));
         if clicked {
@@ -597,6 +658,11 @@ impl Library {
         let c = &t.components.library_shelf;
         let h = t.dense(126.0);
         let pad = t.spacing.sm + 2.0;
+        let (compat_cfg, compat_runners) = if model::THIS_OS != "windows" {
+            (Some(client::compat::load()), Some(client::compat::runners()))
+        } else {
+            (None, None)
+        };
         for e in items {
             let id = e.app_id;
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
@@ -615,7 +681,28 @@ impl Library {
             }
             let body = Rect::from_min_max(pos2(img.right() + t.spacing.lg + 2.0, rect.top() + t.spacing.lg), rect.max - vec2(t.spacing.lg, t.spacing.lg));
             let mut c2 = ui.new_child(UiBuilder::new().max_rect(body).layout(Layout::top_down(Align::Min)));
-            c2.add(egui::Label::new(w::heading_s(t, e.name, t.text)).truncate());
+            c2.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = t.spacing.sm;
+                if let (Some(cfg), Some(runners)) = (&compat_cfg, &compat_runners)
+                    && let Some((label, color, tip)) = compat_badge(t, e, cfg, runners)
+                {
+                    let pw = w::pill_width(ui, label);
+                    let title_max = (ui.available_width() - pw - t.spacing.sm).max(40.0);
+                    ui.allocate_ui_with_layout(vec2(title_max, 24.0), Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(w::heading_s(t, e.name, t.text)).truncate());
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (pr, presp) = ui.allocate_exact_size(vec2(pw, 20.0), Sense::hover());
+                        ui.painter().rect_filled(pr, egui::CornerRadius::same(10), color.gamma_multiply(0.16));
+                        ui.painter().rect_stroke(pr, egui::CornerRadius::same(10), egui::Stroke::new(1.0, color.gamma_multiply(0.45)), egui::StrokeKind::Inside);
+                        let g = ui.painter().layout_no_wrap(label.to_string(), w::font_semibold(11.0), color);
+                        ui.painter().galley(pr.center() - g.size() / 2.0, g, color);
+                        presp.on_hover_text(tip);
+                    });
+                } else {
+                    ui.add(egui::Label::new(w::heading_s(t, e.name, t.text)).truncate());
+                }
+            });
             c2.add_space((body.height() - 22.0 - 44.0 - 10.0).max(t.spacing.sm));
             c2.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = t.spacing.xl;
@@ -1539,6 +1626,27 @@ fn friends_row(ui: &mut Ui, t: &Theme, id: egui::Id, friends: &[client::friends_
 /// Ready to play: installed, or a non-Steam game.
 pub(super) fn ready(e: &Entry) -> bool {
     e.installed.is_some() || is_shortcut(e.app_id)
+}
+
+/// Compatibility badge `(label, accent_color, tooltip)` for non-Windows hosts.
+fn compat_badge(t: &Theme, e: &Entry, cfg: &client::compat::Config, runners: &[client::compat::Runner]) -> Option<(&'static str, egui::Color32, String)> {
+    if model::THIS_OS == "windows" {
+        return None;
+    }
+    let o = e.owned?;
+    if o.runs_on_this_os() {
+        let os = client::download::os_name(model::THIS_OS);
+        return Some((os, t.play, t!("Native {os} version", os = os).to_string()));
+    }
+    match client::compat::plan(o, cfg, runners) {
+        client::compat::Plan::Windows { runner } => {
+            Some(("Steam Play", t.accent, t!("Runs Windows version via {runner}", runner = runner.name).to_string()))
+        }
+        _ if o.runs_on("windows") => {
+            Some(("Windows", t.text_dim, t!("Windows-only (no compatibility runner available)").to_string()))
+        }
+        _ => None,
+    }
 }
 
 /// The name in a list row, cut short with "…" when it doesn't fit.

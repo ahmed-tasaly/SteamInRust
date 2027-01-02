@@ -1100,13 +1100,18 @@ async fn online(
                     sink(Event::ProfileSaved { what: model::ProfileSave::Privacy, result });
                 }),
                 Some(Command::UploadAvatar { path }) => st.with_web(sink, move |web, sink| async move {
-                    let result = match (web, std::fs::read(&path)) {
+                    let read_path = path.clone();
+                    let read_res = tokio::task::spawn_blocking(move || std::fs::read(&read_path))
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r.map_err(|e| e.to_string()));
+                    let result = match (web, read_res) {
                         (Ok(w), Ok(bytes)) => {
                             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "avatar.jpg".into());
                             crate::profile_edit::upload_avatar(&w, bytes, &name).await
                         }
                         (Err(e), _) => Err(e),
-                        (_, Err(e)) => Err(e.to_string()),
+                        (_, Err(e)) => Err(e),
                     };
                     sink(Event::ProfileSaved { what: model::ProfileSave::Avatar, result });
                 }),
@@ -1627,7 +1632,11 @@ async fn online(
                     st.with_web(sink, move |web, sink| async move {
                         let result = async {
                             let web = web?;
-                            let bytes = std::fs::read(&path).map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
+                            let read_path = path.clone();
+                            let bytes = tokio::task::spawn_blocking(move || std::fs::read(&read_path))
+                                .await
+                                .map_err(|e| format!("Couldn't read {}: {e}", path.display()))?
+                                .map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
                             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "image.png".into());
                             let (url, w, h) = crate::chat::upload_image(&web, to, bytes, &name).await?;
                             let text = model::chat::image(&url, w, h);
@@ -3587,18 +3596,21 @@ async fn reload_achievements(conn: Connection, me: SteamId, app_id: AppId, langu
         let native = matches!(mode, crate::LaunchMode::SteamInRust | crate::LaunchMode::NoSteam { .. });
         if native && self.setup_checked.insert(app_id) {
             let library = dir.parent().and_then(|c| c.parent()).and_then(|s| s.parent()).map(std::path::Path::to_path_buf);
-            let steps = library.as_deref().map(|l| crate::installscript::pending(l, app_id, self.steam_root.clone())).unwrap_or_default();
-            if let (false, Some(tx)) = (steps.is_empty(), self.launch_tx.clone()) {
-                tracing::info!("{}: first-time setup, {} step(s)", app.name, steps.len());
-                let (sink, dir, args, total) = (sink.clone(), dir.to_path_buf(), args.clone(), steps.len());
-                sink(Event::FirstTimeSetup { app_id, done: 0, total, step: steps[0].label.clone() });
+            if let (Some(library), Some(tx)) = (library, self.launch_tx.clone()) {
+                let (sink, dir, args, steam_root, app_name) = (sink.clone(), dir.to_path_buf(), args.clone(), self.steam_root.clone(), app.name.clone());
                 tokio::task::spawn_blocking(move || {
-                    let progress = |i: usize, label: &str| sink(Event::FirstTimeSetup { app_id, done: i, total, step: label.to_string() });
-                    if let Err(e) = crate::installscript::run(&steps, &progress) {
-                        tracing::warn!("first-time setup of {app_id}: {e}");
-                        sink(Event::Error(format!("First-time setup didn't finish: {e}")));
+                    let steps = crate::installscript::pending(&library, app_id, steam_root);
+                    if !steps.is_empty() {
+                        tracing::info!("{app_name}: first-time setup, {} step(s)", steps.len());
+                        let total = steps.len();
+                        sink(Event::FirstTimeSetup { app_id, done: 0, total, step: steps[0].label.clone() });
+                        let progress = |i: usize, label: &str| sink(Event::FirstTimeSetup { app_id, done: i, total, step: label.to_string() });
+                        if let Err(e) = crate::installscript::run(&steps, &progress) {
+                            tracing::warn!("first-time setup of {app_id}: {e}");
+                            sink(Event::Error(format!("First-time setup didn't finish: {e}")));
+                        }
+                        sink(Event::FirstTimeSetup { app_id, done: total, total: 0, step: String::new() });
                     }
-                    sink(Event::FirstTimeSetup { app_id, done: total, total: 0, step: String::new() });
                     let _ = tx.send((app_id, dir, args));
                 });
                 return Ok(());

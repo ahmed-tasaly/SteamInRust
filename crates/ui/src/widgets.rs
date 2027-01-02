@@ -97,6 +97,26 @@ pub fn interact(ui: &Ui, resp: &Response, selected: bool) -> Interact {
     }
 }
 
+/// Compute center-cropped UV coordinates for covering `rect` with a texture of size `tex`.
+fn cover_uv(tex: Vec2, rect: Vec2) -> Rect {
+    let ta = tex.x / tex.y.max(1.0);
+    let ra = rect.x / rect.y.max(1.0);
+    if ta > ra {
+        let w = ra / ta;
+        Rect::from_min_max(pos2((1.0 - w) / 2.0, 0.0), pos2((1.0 + w) / 2.0, 1.0))
+    } else {
+        let h = ta / ra;
+        Rect::from_min_max(pos2(0.0, (1.0 - h) / 2.0), pos2(1.0, (1.0 + h) / 2.0))
+    }
+}
+
+/// Draw a consistent keyboard-focus outline when `resp` has focus.
+fn paint_focus_ring(ui: &Ui, t: &Theme, rect: Rect, radius: CornerRadius, resp: &Response) {
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect, radius, Stroke::new(1.5, t.accent), StrokeKind::Outside);
+    }
+}
+
 /// Paint a fill (color, gradient or the theme's picture) into `rect`.
 pub fn paint_fill(ui: &Ui, t: &Theme, rect: Rect, radius: CornerRadius, fill: &ResolvedFill) {
     let p = ui.painter();
@@ -133,15 +153,7 @@ pub fn paint_fill(ui: &Ui, t: &Theme, rect: Rect, radius: CornerRadius, fill: &R
                     match fit {
                         Fit::Stretch => tex.paint_at(ui, rect),
                         Fit::Cover => {
-                            let (ta, ra) = (texture.size.x / texture.size.y, rect.width() / rect.height());
-                            let uv = if ta > ra {
-                                let w = ra / ta;
-                                Rect::from_min_max(pos2((1.0 - w) / 2.0, 0.0), pos2((1.0 + w) / 2.0, 1.0))
-                            } else {
-                                let h = ta / ra;
-                                Rect::from_min_max(pos2(0.0, (1.0 - h) / 2.0), pos2(1.0, (1.0 + h) / 2.0))
-                            };
-                            tex.uv(uv).paint_at(ui, rect);
+                            tex.uv(cover_uv(texture.size, rect.size())).paint_at(ui, rect);
                         }
                         Fit::Tile => {
                             let size = texture.size.max(Vec2::splat(8.0));
@@ -213,9 +225,7 @@ pub fn text_box(ui: &mut Ui, t: &Theme, c: &Component, icon: Option<&str>, label
         let look = t.look(c, s);
         let sel = ui.ctx().animate_bool_with_time(resp.id.with("sel"), selected, 0.18);
         paint_box(ui, t, rect, c, &look, sel);
-        if resp.has_focus() {
-            ui.painter().rect_stroke(rect, t.radius_of(c), Stroke::new(1.5, t.accent), StrokeKind::Outside);
-        }
+        paint_focus_ring(ui, t, rect, t.radius_of(c), &resp);
         let x0 = rect.center().x - (icon_w + gap + if label.is_empty() { 0.0 } else { galley.size().x }) / 2.0;
         if let Some(i) = icon {
             paint_icon(ui.painter(), pos2(x0 + icon_w / 2.0, rect.center().y), i, fid.size * 1.1, look.icon);
@@ -492,15 +502,7 @@ pub fn paint_cover(ui: &Ui, rect: Rect, url: &str, radius: CornerRadius) -> bool
     let (_, Some(texture)) = load(ui, url, rect.size(), true) else {
         return false;
     };
-    let tex = texture.size;
-    let (ta, ra) = (tex.x / tex.y, rect.width() / rect.height());
-    let uv = if ta > ra {
-        let w = ra / ta;
-        Rect::from_min_max(pos2((1.0 - w) / 2.0, 0.0), pos2((1.0 + w) / 2.0, 1.0))
-    } else {
-        let h = ta / ra;
-        Rect::from_min_max(pos2(0.0, (1.0 - h) / 2.0), pos2(1.0, (1.0 + h) / 2.0))
-    };
+    let uv = cover_uv(texture.size, rect.size());
     egui::Image::from_texture(texture).uv(uv).corner_radius(radius).paint_at(ui, rect);
     true
 }
@@ -599,14 +601,7 @@ pub fn paint_cover_fade(ui: &Ui, rect: Rect, urls: &[&str], solid: f32) -> bool 
         }
     }
     let Some(texture) = texture else { return false };
-    let (ta, ra) = (texture.size.x / texture.size.y, rect.width() / rect.height());
-    let uv = if ta > ra {
-        let w = ra / ta;
-        Rect::from_min_max(pos2((1.0 - w) / 2.0, 0.0), pos2((1.0 + w) / 2.0, 1.0))
-    } else {
-        let h = ta / ra;
-        Rect::from_min_max(pos2(0.0, (1.0 - h) / 2.0), pos2(1.0, (1.0 + h) / 2.0))
-    };
+    let uv = cover_uv(texture.size, rect.size());
     let solid = solid.clamp(0.0, 1.0);
     // Three bands of the picture: solid, fading, and the rows' alphas.
     let stops = [(0.0, 255u8), (solid, 255), (solid + (1.0 - solid) * 0.5, 90), (1.0, 0)];
@@ -678,13 +673,7 @@ pub fn placeholder(ui: &Ui, t: &Theme, rect: Rect, title: &str, radius: CornerRa
 
 /// Image if loaded, shimmer while loading, a plain tile if it's missing.
 pub fn image_or_skeleton(ui: &Ui, t: &Theme, rect: Rect, url: &str, radius: CornerRadius) {
-    if !paint_cover(ui, rect, url, radius) {
-        if image_state(ui, url) == ImageState::Missing {
-            placeholder(ui, t, rect, "", radius);
-        } else {
-            skeleton(ui, t, rect, radius);
-        }
-    }
+    image_or_title(ui, t, rect, url, "", radius);
 }
 
 /// Image if loaded; otherwise a titled placeholder once it's known missing.
@@ -844,9 +833,7 @@ pub fn icon_button(ui: &mut Ui, t: &Theme, icon: &str, tooltip: &str, active: bo
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let look = t.look(c, interact(ui, &resp, active));
     paint_box(ui, t, rect, c, &look, 0.0);
-    if resp.has_focus() {
-        ui.painter().rect_stroke(rect, t.radius_of(c), Stroke::new(1.5, t.accent), StrokeKind::Outside);
-    }
+    paint_focus_ring(ui, t, rect, t.radius_of(c), &resp);
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, font(size * 0.5), look.icon);
     if badge_count > 0 {
         badge(ui.painter(), t, rect.right_top() + vec2(-7.0, 7.0), badge_count);
@@ -863,9 +850,7 @@ pub fn bar_button(ui: &mut Ui, t: &Theme, icon: &str, tooltip: &str, active: boo
     let (rect, resp) = ui.allocate_exact_size(vec2(icon_size + t.padding_of(c).x * 2.0, h), Sense::click());
     let look = t.look(c, interact(ui, &resp, active));
     paint_box(ui, t, rect, c, &look, 0.0);
-    if resp.has_focus() {
-        ui.painter().rect_stroke(rect, t.radius_of(c), Stroke::new(1.5, t.accent), StrokeKind::Outside);
-    }
+    paint_focus_ring(ui, t, rect, t.radius_of(c), &resp);
     icon_centered(ui.painter(), rect.center(), icon, icon_size, look.icon);
     if badge_count > 0 {
         badge(ui.painter(), t, pos2(rect.right() - 5.0, rect.top() + 6.0), badge_count);
@@ -882,9 +867,7 @@ pub fn icon_box(ui: &mut Ui, t: &Theme, icon: &str, tooltip: &str, selected: boo
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let look = t.look(c, interact(ui, &resp, selected));
     paint_box(ui, t, rect, c, &look, 0.0);
-    if resp.has_focus() {
-        ui.painter().rect_stroke(rect, t.radius_of(c), Stroke::new(1.5, t.accent), StrokeKind::Outside);
-    }
+    paint_focus_ring(ui, t, rect, t.radius_of(c), &resp);
     icon_centered(ui.painter(), rect.center(), icon, (size * 0.55).round(), look.icon);
     resp.on_hover_text(tooltip).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -923,6 +906,7 @@ pub fn heart_button(ui: &mut Ui, t: &Theme, on: bool, tooltip: &str) -> Response
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let s = interact(ui, &resp, true);
     paint_box(ui, t, rect, c, &t.look(c, s), 0.0);
+    paint_focus_ring(ui, t, rect, t.radius_of(c), &resp);
     paint_heart(ui.painter(), rect.center(), size * 0.5 * (1.0 + 0.06 * s.hover), t.danger);
     resp.on_hover_text(tooltip).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -949,6 +933,7 @@ pub fn wishlist_button_sized(ui: &mut Ui, t: &Theme, wishlisted: bool, label: Op
     if ui.is_rect_visible(rect) {
         let look = t.look(c, interact(ui, &resp, wishlisted));
         paint_box(ui, t, rect, c, &look, 0.0);
+        paint_focus_ring(ui, t, rect, t.radius_of(c), &resp);
         let heart_c = if galley.is_some() { pos2(rect.left() + pad + heart / 2.0, rect.center().y) } else { rect.center() };
         if wishlisted {
             paint_heart(ui.painter(), heart_c, heart * 0.9, look.icon);
@@ -1570,15 +1555,7 @@ pub fn avatar(ui: &mut Ui, t: &Theme, url: &str, size: f32, status: Option<Color
     let radius = CornerRadius::same((size / 2.0) as u8);
     match avatar_texture(ui.ctx(), url, size) {
         Some(handle) => {
-            let tex = handle.size_vec2();
-            let (ta, ra) = (tex.x / tex.y, rect.width() / rect.height());
-            let uv = if ta > ra {
-                let w = ra / ta;
-                Rect::from_min_max(pos2((1.0 - w) / 2.0, 0.0), pos2((1.0 + w) / 2.0, 1.0))
-            } else {
-                let h = ta / ra;
-                Rect::from_min_max(pos2(0.0, (1.0 - h) / 2.0), pos2(1.0, (1.0 + h) / 2.0))
-            };
+            let uv = cover_uv(handle.size_vec2(), rect.size());
             egui::Image::from_texture(egui::load::SizedTexture::from_handle(&handle)).uv(uv).corner_radius(radius).paint_at(ui, rect);
         }
         None => {
@@ -1632,6 +1609,9 @@ pub struct TileInfo<'a> {
     pub last_played: Option<&'a str>,
     /// Time played ("92 hours").
     pub playtime: Option<&'a str>,
+    /// Optional compatibility/status pill shown in the top-right corner at rest:
+    /// `(label, accent_color, tooltip)`.
+    pub badge: Option<(&'a str, Color32, &'a str)>,
 }
 
 /// A game's cover in the theme's `game_card` style (Figma "game card"
@@ -1646,14 +1626,14 @@ pub fn game_tile(ui: &mut Ui, t: &Theme, url: &str, fallback_url: &str, title: &
 /// the button was clicked.
 #[allow(clippy::too_many_arguments)]
 pub fn game_tile_info(ui: &mut Ui, t: &Theme, url: &str, fallback_url: &str, title: &str, installed: bool, size: Vec2, info: &TileInfo) -> (Response, bool) {
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
     if !ui.is_rect_visible(rect) {
         preload(ui, rect, &[url, fallback_url]);
         return (resp, false);
     }
     let c = &t.components.game_card;
     // The button on the card takes the pointer; the card stays "hovered".
-    let on = resp.contains_pointer() && ui.is_enabled();
+    let on = (resp.contains_pointer() || resp.has_focus()) && ui.is_enabled();
     let hover = ui.ctx().animate_bool_with_time(resp.id.with("hover"), on, 0.2);
     let r = t.radius_of(c);
     if !paint_tile_art(ui, t, rect, url, fallback_url, r) {
@@ -1665,6 +1645,23 @@ pub fn game_tile_info(ui: &mut Ui, t: &Theme, url: &str, fallback_url: &str, tit
     }
     // Sized for the design's 191 × 282 card, smaller on smaller or wide cards.
     let k = (size.x / 191.0).min(size.y / 282.0).clamp(0.5, 1.4);
+    if let Some((label, color, tip)) = info.badge
+        && hover < 0.99
+    {
+        let alpha = 1.0 - hover;
+        let g = p.layout_no_wrap(label.to_string(), font_semibold((10.5 * k).clamp(9.0, 12.0)), color.gamma_multiply(alpha));
+        let pad_x = (6.0 * k).round().max(4.0);
+        let pad_y = (3.0 * k).round().max(2.0);
+        let pill_sz = vec2(g.size().x + pad_x * 2.0, g.size().y + pad_y * 2.0);
+        let pill_rect = Rect::from_min_size(pos2(rect.right() - pill_sz.x - 6.0 * k, rect.top() + 6.0 * k), pill_sz);
+        let bg = t.chrome.gamma_multiply(0.84 * alpha);
+        p.rect_filled(pill_rect, CornerRadius::same(4), bg);
+        p.rect_stroke(pill_rect, CornerRadius::same(4), Stroke::new(1.0, color.gamma_multiply(0.45 * alpha)), StrokeKind::Inside);
+        p.galley(pill_rect.center() - g.size() / 2.0, g, color.gamma_multiply(alpha));
+        if !tip.is_empty() && ui.rect_contains_pointer(pill_rect) {
+            resp = resp.on_hover_text(tip);
+        }
+    }
     let mut clicked = false;
     if hover > 0.0 {
         // Dim the picture, darker at the top for the title, tinted below.
@@ -1713,6 +1710,7 @@ pub fn game_tile_info(ui: &mut Ui, t: &Theme, url: &str, fallback_url: &str, tit
     if look.border.a() > 0 && c.border > 0.0 {
         ui.painter().rect_stroke(rect, r, Stroke::new(c.border, look.border), StrokeKind::Outside);
     }
+    paint_focus_ring(ui, t, rect, r, &resp);
     (resp.on_hover_cursor(egui::CursorIcon::PointingHand), clicked)
 }
 
@@ -1889,11 +1887,15 @@ pub fn loading(ui: &mut Ui, t: &Theme, label: &str) {
 
 pub fn empty(ui: &mut Ui, t: &Theme, icon: &str, title: &str, body: &str) {
     ui.vertical_centered(|ui| {
-        ui.add_space(70.0);
-        ui.label(text(icon, 44.0, t.text_faint));
-        ui.add_space(8.0);
+        ui.add_space(64.0);
+        let (badge, _) = ui.allocate_exact_size(Vec2::splat(72.0), Sense::hover());
+        ui.painter().circle_filled(badge.center(), 36.0, t.raised);
+        ui.painter().circle_stroke(badge.center(), 36.0, Stroke::new(1.0, t.text_faint.gamma_multiply(0.18)));
+        icon_centered(ui.painter(), badge.center(), icon, 32.0, t.text_faint);
+        ui.add_space(t.spacing.md);
         ui.label(styled(title, TextStyle::new(t.typography.heading_s.size, Weight::Semibold), t.text));
-        ui.label(body_m(t, body, t.text_dim));
+        ui.add_space(t.spacing.xs);
+        ui.add(egui::Label::new(body_m(t, body, t.text_dim)).wrap());
     });
 }
 
@@ -2380,15 +2382,7 @@ pub fn paint_cover_fading(ui: &Ui, rect: Rect, url: &str, opacity: f32) -> bool 
     let (_, Some(texture)) = load(ui, url, rect.size(), true) else {
         return false;
     };
-    let tex = texture.size;
-    let (ta, ra) = (tex.x / tex.y, rect.width() / rect.height());
-    let uv = if ta > ra {
-        let w = ra / ta;
-        Rect::from_min_max(pos2((1.0 - w) / 2.0, 0.0), pos2((1.0 + w) / 2.0, 1.0))
-    } else {
-        let h = ta / ra;
-        Rect::from_min_max(pos2(0.0, (1.0 - h) / 2.0), pos2(1.0, (1.0 + h) / 2.0))
-    };
+    let uv = cover_uv(texture.size, rect.size());
     let top = Color32::WHITE.gamma_multiply(opacity.clamp(0.0, 1.0));
     let mut mesh = egui::Mesh::with_texture(texture.id);
     let v = |pos: egui::Pos2, uv: egui::Pos2, color: Color32| egui::epaint::Vertex { pos, uv, color };
@@ -2417,6 +2411,7 @@ pub fn list_row(ui: &mut Ui, t: &Theme, c: &Component, icon: Option<&str>, label
     if ui.is_rect_visible(rect) {
         let look = t.look(c, interact(ui, &resp, selected));
         paint_box(ui, t, rect, c, &look, 0.0);
+        paint_focus_ring(ui, t, rect, t.radius_of(c), &resp);
         let mut x = rect.left() + pad.x;
         if let Some(i) = icon {
             paint_icon(ui.painter(), pos2(x + fid.size * 0.55, rect.center().y), i, fid.size * 1.1, look.icon);
