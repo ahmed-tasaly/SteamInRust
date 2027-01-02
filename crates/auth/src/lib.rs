@@ -112,7 +112,7 @@ pub async fn begin_qr(conn: &Connection, device: &Device) -> Result<PendingAuth>
                 device_details: Some(CAuthenticationDeviceDetails {
                     device_friendly_name: Some(device.name.clone()),
                     platform_type: Some(platform),
-                    os_type: Some(OS_TYPE_WIN11),
+                    os_type: Some(CLIENT_OS_TYPE),
                     ..Default::default()
                 }),
             },
@@ -143,7 +143,14 @@ impl Default for Device {
     }
 }
 
-const OS_TYPE_WIN11: i32 = 20;
+#[cfg(windows)]
+const CLIENT_OS_TYPE: i32 = 20; // Windows 11
+#[cfg(target_os = "macos")]
+const CLIENT_OS_TYPE: i32 = -102; // macOS
+#[cfg(target_os = "linux")]
+const CLIENT_OS_TYPE: i32 = -203; // Linux
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+const CLIENT_OS_TYPE: i32 = 0;
 
 pub async fn begin(
     conn: &Connection,
@@ -178,7 +185,7 @@ pub async fn begin(
                 device_details: Some(CAuthenticationDeviceDetails {
                     device_friendly_name: Some(device.name.clone()),
                     platform_type: Some(platform),
-                    os_type: Some(OS_TYPE_WIN11),
+                    os_type: Some(CLIENT_OS_TYPE),
                     ..Default::default()
                 }),
                 guard_data,

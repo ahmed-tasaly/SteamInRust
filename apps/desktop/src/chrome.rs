@@ -10,21 +10,21 @@ use ui::{Theme, icons, widgets as w};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// macOS: the system draws the window buttons and resize edges.
-const MAC_FRAME: bool = cfg!(target_os = "macos");
+/// macOS & Linux: the system draws the window buttons and resize edges.
+const NATIVE_SYSTEM_FRAME: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 
 /// Windows: the player chose the Windows title bar (Settings → Appearance),
 /// read once at start (see [`load_windows_frame`]).
 static WINDOWS_FRAME: AtomicBool = AtomicBool::new(false);
 
 /// Does the system draw the window buttons and resize edges: always on a
-/// Mac; on Windows when the player chose the Windows title bar. Some old
+/// Mac or Linux; on Windows when the player chose the Windows title bar. Some old
 /// Intel graphics drivers draw a frameless window's picture shifted by the
 /// size of the frame Windows would have had, leaving a black stripe at the
 /// top and left and clicks landing off (#154); with the normal Windows
 /// frame they draw it in place.
 pub fn system_frame() -> bool {
-    MAC_FRAME || WINDOWS_FRAME.load(Ordering::Relaxed)
+    NATIVE_SYSTEM_FRAME || WINDOWS_FRAME.load(Ordering::Relaxed)
 }
 
 /// The file whose presence means "use the Windows title bar". A file of

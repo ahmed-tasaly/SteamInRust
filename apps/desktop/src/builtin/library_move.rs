@@ -365,9 +365,10 @@ impl Library {
                 }
             }
         }
-        if w::button(ui, t, Some(icons::FOLDER), t!("Choose another folder…"), w::Kind::Ghost, w::Size::Sm).clicked()
-            && let Some(p) = rfd::FileDialog::new().pick_folder()
-        {
+        if w::button(ui, t, Some(icons::FOLDER), t!("Choose another folder…"), w::Kind::Ghost, w::Size::Sm).clicked() {
+            crate::file_dialog::pick_folder(ui.ctx(), "library-move-dest");
+        }
+        if let Some(p) = crate::file_dialog::take_path("library-move-dest") {
             let p = local::library_root_of(&p);
             if let Some(d) = &mut self.moves.dialog {
                 if !libraries.iter().any(|l| local::same_path(l, &p)) {

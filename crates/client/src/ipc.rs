@@ -1382,7 +1382,40 @@ pub async fn global_percentages(conn: &Connection, app_id: AppId) -> Vec<(String
 
 fn http() -> &'static reqwest::Client {
     static HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    HTTP.get_or_init(|| reqwest::Client::builder().user_agent("Valve/Steam HTTP Client 1.0").build().unwrap_or_default())
+    HTTP.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent("Valve/Steam HTTP Client 1.0")
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_default()
+    })
+}
+
+fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || v6.is_unique_local() || v6.is_unicast_link_local()
+        }
+    }
+}
+
+pub(crate) fn is_allowed_http_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw) else { return false };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = url.host() else { return false };
+    match host {
+        reqwest::Host::Domain(d) => {
+            let lower = d.to_ascii_lowercase();
+            lower != "localhost" && !lower.ends_with(".localhost") && !lower.ends_with(".local")
+        }
+        reqwest::Host::Ipv4(v4) => !is_disallowed_ip(std::net::IpAddr::V4(v4)),
+        reqwest::Host::Ipv6(v6) => !is_disallowed_ip(std::net::IpAddr::V6(v6)),
+    }
 }
 
 /// A player's avatar, decoded to RGBA. `hash`: the avatar hash Steam sends
@@ -1401,6 +1434,14 @@ pub async fn avatar(hash: &str, size: u8) -> Option<(u32, u32, Vec<u8>)> {
 
 /// ISteamHTTP, done by the app.
 pub async fn http_request(method: i32, url: &str, headers: &[(String, String)], params: &[(String, String)], body: Option<(String, Vec<u8>)>, timeout_ms: u32) -> Reply {
+    http_request_inner(false, method, url, headers, params, body, timeout_ms).await
+}
+
+async fn http_request_inner(allow_local: bool, method: i32, url: &str, headers: &[(String, String)], params: &[(String, String)], body: Option<(String, Vec<u8>)>, timeout_ms: u32) -> Reply {
+    if !allow_local && !is_allowed_http_url(url) {
+        tracing::warn!("blocked ISteamHTTP request to disallowed URL: {url}");
+        return Reply::HttpDone { status: 0, headers: Vec::new(), body: Vec::new(), timed_out: false };
+    }
     let m = match method {
         2 => reqwest::Method::HEAD,
         3 => reqwest::Method::POST,
@@ -1665,7 +1706,7 @@ mod tests {
                 }
                 let _ = s.write_all(b"0\r\n\r\n").await;
             });
-            let reply = http_request(1, &format!("http://{addr}/big"), &[], &[], None, 5_000).await;
+            let reply = http_request_inner(true, 1, &format!("http://{addr}/big"), &[], &[], None, 5_000).await;
             let _ = srv.await;
             match reply {
                 Reply::HttpDone { status, body, .. } => {
@@ -1675,5 +1716,15 @@ mod tests {
                 other => panic!("unexpected reply: {other:?}"),
             }
         });
+    }
+
+    #[test]
+    fn ssrf_blocks_disallowed_urls() {
+        assert!(!is_allowed_http_url("file:///etc/passwd"));
+        assert!(!is_allowed_http_url("http://127.0.0.1:8080/secret"));
+        assert!(!is_allowed_http_url("http://169.254.169.254/latest/meta-data/"));
+        assert!(!is_allowed_http_url("http://localhost:3000/"));
+        assert!(!is_allowed_http_url("http://[::1]/"));
+        assert!(is_allowed_http_url("https://api.steampowered.com/ISteamApps/GetAppList/v2/"));
     }
 }

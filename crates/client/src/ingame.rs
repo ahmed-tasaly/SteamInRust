@@ -78,7 +78,7 @@ pub fn set_waker(f: impl Fn() + Send + Sync + 'static) {
     let _ = WAKER.set(Arc::new(f));
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, unix)), allow(dead_code))]
 fn wake() {
     if let Some(w) = WAKER.get() {
         w();
@@ -87,12 +87,12 @@ fn wake() {
 
 /// Connections made since the last call.
 pub fn take_new() -> Vec<Conn> {
-    std::mem::take(&mut *NEW.lock().unwrap())
+    std::mem::take(&mut *NEW.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// A game connected and nobody picked it up yet.
 pub fn has_new() -> bool {
-    !NEW.lock().unwrap().is_empty()
+    !NEW.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
 }
 
 /// Accept overlay connections on `<pipe>-overlay`. `app_for` checks a
@@ -120,10 +120,42 @@ pub async fn accept(pipe: String, app_for: impl Fn(&str) -> Option<AppId> + Send
     }
 }
 
+#[cfg(unix)]
+pub(crate) fn unix_socket_path(pipe: &str) -> std::path::PathBuf {
+    let clean: String = pipe.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    std::env::temp_dir().join(format!("{clean}-overlay.sock"))
+}
+
+/// Accept overlay connections on Unix domain socket `<pipe>-overlay.sock`.
+#[cfg(unix)]
+pub async fn accept(pipe: String, app_for: impl Fn(&str) -> Option<AppId> + Send + Sync + 'static) {
+    let path = unix_socket_path(&pipe);
+    let _ = std::fs::remove_file(&path);
+    let listener = match tokio::net::UnixListener::bind(&path) {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::warn!("overlay socket {}: {e}", path.display());
+            return;
+        }
+    };
+    let app_for = Arc::new(app_for);
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                tokio::spawn(serve(stream, app_for.clone()));
+            }
+            Err(e) => {
+                tracing::debug!("overlay socket accept: {e}");
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }
+    }
+}
+
 const MAX_HELLO_BYTES: usize = 512;
 const MAX_FROM_GAME_BYTES: usize = 64 * 1024;
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, unix)), allow(dead_code))]
 async fn read_message(r: &mut (impl tokio::io::AsyncRead + Unpin), max_bytes: usize) -> std::io::Result<Vec<u8>> {
     use tokio::io::AsyncReadExt;
     let n = r.read_u32_le().await? as usize;
@@ -135,7 +167,7 @@ async fn read_message(r: &mut (impl tokio::io::AsyncRead + Unpin), max_bytes: us
     Ok(body)
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, unix)), allow(dead_code))]
 async fn serve<S>(pipe: S, app_for: Arc<dyn Fn(&str) -> Option<AppId> + Send + Sync>)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
@@ -225,5 +257,13 @@ mod tests {
             let finished = tokio::time::timeout(std::time::Duration::from_millis(300), task2).await;
             assert!(finished.is_ok(), "serve must terminate immediately on >64KiB post-Hello frame");
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_path_sanitizes_pipe_name() {
+        let p = unix_socket_path("sir/pipe:123");
+        let name = p.file_name().unwrap().to_string_lossy();
+        assert_eq!(name, "sir_pipe_123-overlay.sock");
     }
 }

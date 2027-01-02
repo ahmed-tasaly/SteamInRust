@@ -24,8 +24,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// Is Steam Play offered on this system? (Only the Mac for now.)
-pub const SUPPORTED: bool = cfg!(target_os = "macos");
+/// Is Steam Play offered on this system? (macOS and Linux.)
+pub const SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 
 /// What kind of runner it is (they start differently).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,13 +96,17 @@ static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
 
 /// The saved choices (defaults if there are none yet).
 pub fn load() -> Config {
-    let mut cached = CONFIG.lock().unwrap();
-    cached.get_or_insert_with(|| std::fs::read_to_string(config_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()).clone()
+    if let Some(cfg) = CONFIG.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return cfg.clone();
+    }
+    let loaded: Config = std::fs::read_to_string(config_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let mut cached = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+    cached.get_or_insert(loaded).clone()
 }
 
 pub fn save(cfg: &Config) -> Result<(), String> {
     let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    *CONFIG.lock().unwrap() = Some(cfg.clone());
+    *CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = Some(cfg.clone());
     std::fs::write(config_path(), json).map_err(|e| e.to_string())
 }
 
@@ -133,20 +137,35 @@ pub enum Blocker {
 
 /// What [`runners`] found last, and when.
 static FOUND: Mutex<Option<(Instant, Vec<Runner>)>> = Mutex::new(None);
+static SCANNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn scan_now() -> Vec<Runner> {
+    scan(&search_roots(), std::env::var_os("STEAMINRUST_WINE").map(PathBuf::from))
+}
 
 /// Runners on this computer, best first (CrossOver, then Wine builds).
-/// Looked up again at most every 30 seconds; [`rescan`] forces it.
+/// Looked up again at most every 30 seconds in the background; [`rescan`] forces it.
 pub fn runners() -> Vec<Runner> {
+    use std::sync::atomic::Ordering;
     if !SUPPORTED {
         return Vec::new();
     }
-    let mut found = FOUND.lock().unwrap();
-    if let Some((at, list)) = found.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(30)) {
-        let _ = at;
-        return list.clone();
+    let cached = {
+        let found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
+        found.as_ref().map(|(at, list)| (at.elapsed() < Duration::from_secs(30), list.clone()))
+    };
+    if let Some((fresh, list)) = cached {
+        if !fresh && SCANNING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            let _ = std::thread::Builder::new().name("compat-scan".into()).spawn(|| {
+                let list = scan_now();
+                *FOUND.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), list));
+                SCANNING.store(false, Ordering::Release);
+            });
+        }
+        return list;
     }
-    let list = scan(&search_roots(), std::env::var_os("STEAMINRUST_WINE").map(PathBuf::from));
-    *found = Some((Instant::now(), list.clone()));
+    let list = scan_now();
+    *FOUND.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), list.clone()));
     list
 }
 
@@ -160,7 +179,7 @@ pub fn playable_here(app: &OwnedApp) -> bool {
         return app.runs_on_this_os();
     }
     let found = runners();
-    let cfg = CONFIG.lock().unwrap();
+    let cfg = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
     match cfg.as_ref() {
         Some(cfg) => install_blocker(app, cfg, &found).is_none(),
         None => {
@@ -172,16 +191,28 @@ pub fn playable_here(app: &OwnedApp) -> bool {
 
 /// Look again now (after installing CrossOver or Wine).
 pub fn rescan() -> Vec<Runner> {
-    *FOUND.lock().unwrap() = None;
+    *FOUND.lock().unwrap_or_else(|e| e.into_inner()) = None;
     runners()
 }
 
-/// Folders apps are installed in: `/Applications`, `~/Applications`, and
-/// ours (the Wine build SteamInRust installs, see [`install_wine`]).
+/// Folders apps or compatibility tools are installed in.
 fn search_roots() -> Vec<PathBuf> {
-    let mut roots = vec![PathBuf::from("/Applications")];
-    if let Some(home) = std::env::var_os("HOME") {
-        roots.push(PathBuf::from(home).join("Applications"));
+    let mut roots = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        roots.push(PathBuf::from("/Applications"));
+        if let Some(home) = std::env::var_os("HOME") {
+            roots.push(PathBuf::from(home).join("Applications"));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let h = PathBuf::from(home);
+            roots.push(h.join(".steam/root/compatibilitytools.d"));
+            roots.push(h.join(".local/share/Steam/compatibilitytools.d"));
+            roots.push(h.join(".local/share/Steam/steamapps/common"));
+        }
     }
     roots.push(runners_dir());
     roots
@@ -341,7 +372,7 @@ impl WineInstall {
     }
 
     pub fn finished(&self) -> Option<Result<(), String>> {
-        self.result.lock().unwrap().clone()
+        self.result.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -352,7 +383,7 @@ pub async fn install_wine(progress: std::sync::Arc<WineInstall>) -> Result<(), S
     if r.is_err() {
         let _ = std::fs::remove_file(runners_dir().join(".wine-download.tar.xz"));
     }
-    *progress.result.lock().unwrap() = Some(r.clone());
+    *progress.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.clone());
     if r.is_ok() {
         rescan();
     }
@@ -492,6 +523,33 @@ fn scan(roots: &[PathBuf], custom: Option<PathBuf>) -> Vec<Runner> {
         let real = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
         if p.is_file() && !out.iter().any(|r| std::fs::canonicalize(&r.wine).ok().as_ref() == Some(&real)) && !out.iter().any(|r| r.name == *name) {
             out.push(Runner { id: id.to_string(), name: name.to_string(), kind: Kind::Wine, wine: p });
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for root in roots {
+            let Ok(entries) = std::fs::read_dir(root) else { continue };
+            for entry in entries.flatten() {
+                let dir = entry.path();
+                if !dir.is_dir() {
+                    continue;
+                }
+                let wine = ["files/bin/wine", "dist/bin/wine", "bin/wine"].iter().map(|rel| dir.join(rel)).find(|p| p.is_file());
+                if let Some(wine) = wine {
+                    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Proton".into());
+                    let id = format!("linux-{}", name.to_lowercase().replace(' ', "-"));
+                    if !out.iter().any(|r| r.id == id) {
+                        out.push(Runner { id, name, kind: Kind::Wine, wine });
+                    }
+                }
+            }
+        }
+        for (id, name, path) in [("wine-usr", "System Wine", "/usr/bin/wine"), ("wine64-usr", "System Wine64", "/usr/bin/wine64"), ("wine-local", "Local Wine", "/usr/local/bin/wine")] {
+            let p = PathBuf::from(path);
+            let real = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if p.is_file() && !out.iter().any(|r| std::fs::canonicalize(&r.wine).ok().as_ref() == Some(&real)) {
+                out.push(Runner { id: id.into(), name: name.into(), kind: Kind::Wine, wine: p });
+            }
         }
     }
     if let Some(c) = custom {

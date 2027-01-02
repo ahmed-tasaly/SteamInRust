@@ -105,7 +105,7 @@ impl Gate {
 
     async fn acquire(self: &Arc<Self>) -> Slot {
         let rx = {
-            let mut s = self.state.lock().unwrap();
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if s.0 > 0 {
                 s.0 -= 1;
                 return Slot(self.clone());
@@ -121,7 +121,7 @@ impl Gate {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut s = self.0.state.lock().unwrap();
+        let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         // Hand the slot to the newest waiter still there.
         while let Some(tx) = s.1.pop() {
             if tx.send(()).is_ok() {
@@ -139,7 +139,7 @@ impl Drop for Slot {
 pub fn trim_decoded(ctx: &egui::Context) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     {
-        let mut last = LAST.lock().unwrap();
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         if last.is_some_and(|l| l.elapsed() < Duration::from_secs(5)) {
             return;
         }
@@ -217,7 +217,7 @@ impl BytesLoader for ImageCache {
         let now_pass = self.pass.load(Ordering::Relaxed);
         let now = Instant::now();
         let found = {
-            let mut entries = self.entries.lock().unwrap();
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             match entries.get_mut(uri) {
                 Some(Entry::Pending { pass: p, asked, .. }) => {
                     *p = now_pass;
@@ -236,7 +236,7 @@ impl BytesLoader for ImageCache {
             _ => {}
         }
         let my_gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
-        self.entries.lock().unwrap().insert(uri.to_string(), Entry::Pending { token: my_gen, pass: now_pass, asked: now });
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).insert(uri.to_string(), Entry::Pending { token: my_gen, pass: now_pass, asked: now });
         let (uri, ctx) = (uri.to_string(), ctx.clone());
         let path = self.dir.join(Self::key(&uri));
         let (http, slots, entries, pass) = (self.http.clone(), self.slots.clone(), self.entries.clone(), self.pass.clone());
@@ -262,12 +262,19 @@ impl BytesLoader for ImageCache {
             let failed = |err: String| Entry::Failed(err, Instant::now());
             // 1. A saved copy shows right away (even if it's old, or offline).
             // One that isn't a picture (cut short, or an error page) is fetched again.
-            let saved = std::fs::read(&path).ok().filter(|b| looks_like_picture(b));
-            let meta = read_meta(&path);
+            let read_path = path.clone();
+            let (saved, meta, is_fresh) = tokio::task::spawn_blocking(move || {
+                let saved = std::fs::read(&read_path).ok().filter(|b| looks_like_picture(b));
+                let meta = read_meta(&read_path);
+                let fresh = age(&read_path).is_some_and(|a| a < FRESH_FOR);
+                (saved, meta, fresh)
+            })
+            .await
+            .unwrap_or((None, Meta::default(), false));
             let is_revalidation = saved.is_some();
             if let Some(bytes) = &saved {
                 done(Entry::Ready(Bytes::from(bytes.clone()), meta.mime.clone(), Instant::now()), false);
-                if age(&path).is_some_and(|a| a < FRESH_FOR) {
+                if is_fresh {
                     // Touch-free: fresh enough, nothing else to do.
                     return;
                 }
@@ -330,9 +337,13 @@ impl BytesLoader for ImageCache {
             match sent {
                 Ok(resp) if resp.status() == reqwest::StatusCode::NOT_MODIFIED => {
                     // Still current: mark it fresh again.
-                    if let Ok(f) = std::fs::File::options().append(true).open(&path) {
-                        let _ = f.set_modified(SystemTime::now());
-                    }
+                    let touch_path = path.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Ok(f) = std::fs::File::options().append(true).open(&touch_path) {
+                            let _ = f.set_modified(SystemTime::now());
+                        }
+                    })
+                    .await;
                 }
                 Ok(resp) if resp.status().is_success() => {
                     if cancel_if_stale(&entries, &uri, my_gen, is_revalidation, pass.load(Ordering::Relaxed)) {
@@ -342,11 +353,17 @@ impl BytesLoader for ImageCache {
                     let meta = Meta { mime: header(reqwest::header::CONTENT_TYPE), etag: header(reqwest::header::ETAG), last_modified: header(reqwest::header::LAST_MODIFIED) };
                     match read_image_bytes(resp).await {
                         Ok(bytes) => {
-                            let tmp = path.with_extension("part");
-                            if std::fs::write(&tmp, &bytes).is_ok() {
-                                let _ = std::fs::rename(&tmp, &path);
-                                let _ = std::fs::write(path.with_extension("json"), serde_json::to_string(&meta).unwrap_or_default());
-                            }
+                            let write_path = path.clone();
+                            let write_bytes = bytes.clone();
+                            let write_meta = serde_json::to_string(&meta).unwrap_or_default();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let tmp = write_path.with_extension("part");
+                                if std::fs::write(&tmp, &write_bytes).is_ok() {
+                                    let _ = std::fs::rename(&tmp, &write_path);
+                                    let _ = std::fs::write(write_path.with_extension("json"), write_meta);
+                                }
+                            })
+                            .await;
                             done(Entry::Ready(Bytes::from(bytes), meta.mime, Instant::now()), is_revalidation);
                         }
                         Err(e) if saved.is_none() => done(failed(e), false),
@@ -366,25 +383,25 @@ impl BytesLoader for ImageCache {
     }
 
     fn forget(&self, uri: &str) {
-        self.entries.lock().unwrap().remove(uri);
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).remove(uri);
     }
 
     fn forget_all(&self) {
-        self.entries.lock().unwrap().clear();
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     fn end_pass(&self, _pass: u64) {
         self.pass.fetch_add(1, Ordering::Relaxed);
-        let mut swept = self.swept.lock().unwrap();
+        let mut swept = self.swept.lock().unwrap_or_else(|e| e.into_inner());
         if swept.elapsed() < Duration::from_secs(5) {
             return;
         }
         *swept = Instant::now();
-        drop_unclaimed(&mut self.entries.lock().unwrap(), UNCLAIMED_FOR);
+        drop_unclaimed(&mut self.entries.lock().unwrap_or_else(|e| e.into_inner()), UNCLAIMED_FOR);
     }
 
     fn byte_size(&self) -> usize {
-        self.entries.lock().unwrap().values().map(|e| if let Entry::Ready(b, ..) = e { b.len() } else { 0 }).sum()
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).values().map(|e| if let Entry::Ready(b, ..) = e { b.len() } else { 0 }).sum()
     }
 }
 

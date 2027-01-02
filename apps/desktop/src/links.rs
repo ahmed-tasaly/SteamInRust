@@ -413,15 +413,83 @@ pub fn unregister() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
+const LINUX_DESKTOP_ID: &str = "steaminrust.desktop";
+
+#[cfg(any(target_os = "linux", test))]
+fn desktop_entry_text(exe: &std::path::Path) -> String {
+    let raw = exe.to_string_lossy();
+    let escaped: String = raw
+        .chars()
+        .flat_map(|c| match c {
+            '\\' => ['\\', '\\'].into_iter().take(2).collect::<Vec<_>>(),
+            '"' => ['\\', '"'].into_iter().take(2).collect::<Vec<_>>(),
+            '%' => ['%', '%'].into_iter().take(2).collect::<Vec<_>>(),
+            other => vec![other],
+        })
+        .collect();
+    let exec = if raw.contains(char::is_whitespace) {
+        format!("\"{escaped}\" %u")
+    } else {
+        format!("{escaped} %u")
+    };
+    format!(
+        "[Desktop Entry]\nType=Application\nName=SteamInRust\nExec={exec}\nTerminal=false\nCategories=Game;\nMimeType=x-scheme-handler/steam;\n"
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn linux_desktop_path() -> Option<PathBuf> {
+    let base = directories::BaseDirs::new()?;
+    Some(base.data_local_dir().join("applications").join(LINUX_DESKTOP_ID))
+}
+
+#[cfg(target_os = "linux")]
+pub fn is_default_handler() -> bool {
+    std::process::Command::new("xdg-mime")
+        .args(["query", "default", "x-scheme-handler/steam"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == LINUX_DESKTOP_ID)
+}
+
+#[cfg(target_os = "linux")]
+pub fn register() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let path = linux_desktop_path().ok_or("No local applications folder found")?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, desktop_entry_text(&exe)).map_err(|e| e.to_string())?;
+    let status = std::process::Command::new("xdg-mime")
+        .args(["default", LINUX_DESKTOP_ID, "x-scheme-handler/steam"])
+        .status()
+        .map_err(|e| format!("failed to run xdg-mime: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("xdg-mime exited with {status}"))
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn unregister() -> Result<(), String> {
+    if let Some(path) = linux_desktop_path() {
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn is_default_handler() -> bool {
     false
 }
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn register() -> Result<(), String> {
-    Err("Only supported on Windows and macOS for now".into())
+    Err("Only supported on Windows, macOS, and Linux".into())
 }
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn unregister() -> Result<(), String> {
     Ok(())
 }
@@ -565,7 +633,7 @@ mod mac {
 
 /// Put a shortcut to a game on the desktop (an internet shortcut to
 /// `steam://rungameid/<id>`, with the game's own icon).
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 pub fn desktop_shortcut(app_id: u32, name: &str, icon: Option<PathBuf>) -> Result<PathBuf, String> {
     let desktop = directories::UserDirs::new().and_then(|d| d.desktop_dir().map(|p| p.to_path_buf())).ok_or("No desktop folder found")?;
     let path = desktop.join(format!("{}.url", safe_name(name)));
@@ -574,6 +642,24 @@ pub fn desktop_shortcut(app_id: u32, name: &str, icon: Option<PathBuf>) -> Resul
         text.push_str(&format!("IconFile={}\r\nIconIndex=0\r\n", icon.display()));
     }
     std::fs::write(&path, text).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+/// Linux: put an XDG `.desktop` entry on the user's desktop.
+#[cfg(target_os = "linux")]
+pub fn desktop_shortcut(app_id: u32, name: &str, icon: Option<PathBuf>) -> Result<PathBuf, String> {
+    let desktop = directories::UserDirs::new().and_then(|d| d.desktop_dir().map(|p| p.to_path_buf())).ok_or("No desktop folder found")?;
+    let path = desktop.join(format!("{}.desktop", safe_name(name)));
+    let mut text = format!("[Desktop Entry]\nType=Application\nName={name}\nExec=xdg-open steam://rungameid/{app_id}\nCategories=Game;\n");
+    if let Some(icon) = icon {
+        text.push_str(&format!("Icon={}\n", icon.display()));
+    }
+    std::fs::write(&path, text).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
+    }
     Ok(path)
 }
 
@@ -709,12 +795,22 @@ pub fn game_icon(app: Option<&model::OwnedApp>, install_dir: &std::path::Path) -
     named.map(file).filter(|p| p.is_file()).or_else(|| std::fs::read_dir(&resources).ok()?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "icns")))
 }
 
-/// Best icon for a game: its main executable.
-#[cfg(not(target_os = "macos"))]
+/// Best icon for a game: its main executable (Windows).
+#[cfg(windows)]
 pub fn game_icon(app: Option<&model::OwnedApp>, install_dir: &std::path::Path) -> Option<PathBuf> {
     let exe = app?.launch.iter().find(|l| l.runs_on_this_os() && l.executable.to_lowercase().ends_with(".exe"))?;
     let p = install_dir.join(exe.executable.replace('/', "\\"));
     p.exists().then_some(p)
+}
+
+/// Best icon for a game on Linux: an icon image in the install directory if present.
+#[cfg(target_os = "linux")]
+pub fn game_icon(_app: Option<&model::OwnedApp>, install_dir: &std::path::Path) -> Option<PathBuf> {
+    std::fs::read_dir(install_dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|x| x.to_str()).is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "png" | "svg" | "ico" | "xpm")))
 }
 
 #[cfg(test)]
@@ -809,5 +905,16 @@ mod tests {
         assert!(rx.try_recv().is_err(), "no invalid/unauthenticated messages may pass");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_entry_text_escapes_and_sets_mime() {
+        let plain = desktop_entry_text(std::path::Path::new("/usr/bin/steam-rs"));
+        assert!(plain.contains("[Desktop Entry]"));
+        assert!(plain.contains("Exec=/usr/bin/steam-rs %u\n"));
+        assert!(plain.contains("MimeType=x-scheme-handler/steam;"));
+
+        let spaced = desktop_entry_text(std::path::Path::new("/opt/My Games/steam-rs"));
+        assert!(spaced.contains("Exec=\"/opt/My Games/steam-rs\" %u\n"));
     }
 }

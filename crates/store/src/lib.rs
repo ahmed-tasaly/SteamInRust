@@ -330,10 +330,16 @@ impl Default for StoreClient {
 
 impl StoreClient {
     pub fn new(country: &str, language: &str) -> Self {
-        let http = reqwest::Client::builder()
-            .user_agent(concat!("SteamInRust/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .expect("http client");
+        static HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        let http = HTTP
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .user_agent(concat!("SteamInRust/", env!("CARGO_PKG_VERSION")))
+                    .timeout(std::time::Duration::from_secs(15))
+                    .build()
+                    .expect("http client")
+            })
+            .clone();
         Self { http, country: country.into(), language: language.into() }
     }
 

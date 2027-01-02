@@ -205,15 +205,35 @@ fn redact_secret_values(input: &str) -> String {
     lines.join("\n")
 }
 
+#[cfg(target_os = "linux")]
+fn linux_distro() -> Option<String> {
+    let text = std::fs::read_to_string("/etc/os-release").ok()?;
+    text.lines()
+        .find_map(|l| l.strip_prefix("PRETTY_NAME="))
+        .map(|v| v.trim().trim_matches('"').to_string())
+        .filter(|v| !v.is_empty())
+}
+
 /// Short environment header safe to include in public issues.
 pub fn system_info() -> String {
-    format!(
+    let mut info = format!(
         "SteamInRust: v{}\nOS: {} ({})\nDebug build: {}",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH,
         cfg!(debug_assertions),
-    )
+    );
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(distro) = linux_distro() {
+            info.push_str(&format!("\nDistro: {distro}"));
+        }
+        let session = std::env::var("XDG_SESSION_TYPE").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "unset".into());
+        let wayland = std::env::var("WAYLAND_DISPLAY").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "unset".into());
+        info.push_str(&format!("\nSession: {session} (WAYLAND_DISPLAY={wayland})"));
+        info.push_str(&format!("\nWine/Proton runners: {}", client::compat::runners().len()));
+    }
+    info
 }
 
 /// Build the full markdown body shown in the preview modal and saved to disk.
@@ -299,5 +319,17 @@ mod tests {
         assert!(url.len() <= MAX_URL_BYTES + 16);
         assert!(url.starts_with(REPO_ISSUES_URL));
         assert!(url.contains("truncated"));
+    }
+
+    #[test]
+    fn system_info_includes_linux_fields() {
+        let info = system_info();
+        assert!(info.contains("SteamInRust: v"));
+        #[cfg(target_os = "linux")]
+        {
+            assert!(info.contains("Session: "));
+            assert!(info.contains("WAYLAND_DISPLAY="));
+            assert!(info.contains("Wine/Proton runners: "));
+        }
     }
 }

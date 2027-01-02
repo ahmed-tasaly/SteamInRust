@@ -100,9 +100,19 @@ fn missing_steamclient(is64: bool) -> &'static str {
     if is64 { "steamclient.dll not found next to SteamInRust" } else { "steamclient32.dll (for 32-bit games) not found next to SteamInRust" }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn missing_steamclient(_: bool) -> &'static str {
     "libsteamclient.dylib not found next to SteamInRust"
+}
+
+#[cfg(target_os = "linux")]
+fn missing_steamclient(_: bool) -> &'static str {
+    "libsteamclient.so not found next to SteamInRust"
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+fn missing_steamclient(_: bool) -> &'static str {
+    "steamclient library not found next to SteamInRust"
 }
 
 /// Is the program 64-bit? `None` if it isn't there (or isn't a program).
@@ -421,13 +431,20 @@ fn pe_is_64bit(path: &Path) -> Option<bool> {
 /// (`target/i686-pc-windows-gnu/<profile>/steamclient.dll`).
 #[cfg(not(windows))]
 pub fn steamclient_dll(_is64: bool) -> Option<PathBuf> {
-    // macOS: one universal library for Intel (Rosetta) and Apple games,
-    // `cargo xtask steamclient-mac` while developing, in the app bundle once packaged.
     if let Some(p) = std::env::var_os("STEAMINRUST_STEAMCLIENT64").map(PathBuf::from) {
         return p.is_file().then_some(p);
     }
     let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    [dir.join("steamclient.dylib"), dir.join("libsteamclient.dylib")].into_iter().find(|p| p.is_file())
+    steamclient_candidates(&dir).into_iter().find(|p| p.is_file())
+}
+
+#[cfg(not(windows))]
+fn steamclient_candidates(dir: &Path) -> [PathBuf; 2] {
+    if cfg!(target_os = "macos") {
+        [dir.join("steamclient.dylib"), dir.join("libsteamclient.dylib")]
+    } else {
+        [dir.join("libsteamclient.so"), dir.join("steamclient.so")]
+    }
 }
 
 #[cfg(windows)]
@@ -648,13 +665,17 @@ fn command(app: &OwnedApp, install_dir: &Path, extra_args: &str, connect: &[Stri
     let opt = pick_launch_option(app, install_dir, launch_index, model::THIS_OS)
         .ok_or_else(|| format!("{} has no launch option for this OS", app.name))?;
 
-    let target = install_dir.join(normalize(&opt.executable));
+    let rel_exe = depot::install::validate_rel_path(&opt.executable)
+        .map_err(|e| format!("unsafe launch executable for {}: {e}", app.name))?;
+    let target = install_dir.join(rel_exe);
     let exe = program(&target);
     let cwd = if opt.working_dir.is_empty() {
         // A bundle runs from the folder it's in, like Steam does on macOS.
         if exe != target { target.parent() } else { exe.parent() }.unwrap_or(install_dir).to_path_buf()
     } else {
-        install_dir.join(normalize(&opt.working_dir))
+        let rel_cwd = depot::install::validate_rel_path(&opt.working_dir)
+            .map_err(|e| format!("unsafe working_dir for {}: {e}", app.name))?;
+        install_dir.join(rel_cwd)
     };
     tracing::info!("launching {} ({})", app.name, exe.display());
 
@@ -2255,5 +2276,16 @@ mod tests {
             launch_index: None,
         };
         assert!(spawn(&app_obj, &dir, &malicious).is_err());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn steamclient_candidates_match_platform() {
+        let c = super::steamclient_candidates(Path::new("/tmp/sir"));
+        if cfg!(target_os = "macos") {
+            assert_eq!(c, [PathBuf::from("/tmp/sir/steamclient.dylib"), PathBuf::from("/tmp/sir/libsteamclient.dylib")]);
+        } else {
+            assert_eq!(c, [PathBuf::from("/tmp/sir/libsteamclient.so"), PathBuf::from("/tmp/sir/steamclient.so")]);
+        }
     }
 }

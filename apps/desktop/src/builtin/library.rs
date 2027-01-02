@@ -1487,13 +1487,16 @@ impl Library {
             ui.add_space(8.0);
             ui.label(w::body_s(t, t!("Program"), t.text_dim));
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut g.exe).hint_text(t!("Path to the game's .exe")).desired_width(360.0).margin(vec2(10.0, 8.0))).with_edit_menu();
+                let hint = if cfg!(windows) { t!("Path to the game's .exe") } else { t!("Path to the game's executable") };
+                ui.add(egui::TextEdit::singleline(&mut g.exe).hint_text(hint).desired_width(360.0).margin(vec2(10.0, 8.0))).with_edit_menu();
                 if w::button(ui, t, Some(icons::FOLDER), t!("Choose…"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                    if let Some(path) = rfd::FileDialog::new().add_filter("Programs", &["exe", "bat", "cmd", "lnk"]).pick_file() {
-                        g.exe = path.display().to_string();
-                        if g.name.is_empty() {
-                            g.name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                        }
+                    let filter = if cfg!(windows) { Some(("Programs", &["exe", "bat", "cmd", "lnk"][..])) } else { None };
+                    crate::file_dialog::pick_file(ui.ctx(), "library-add-non-steam", filter);
+                }
+                if let Some(path) = crate::file_dialog::take_path("library-add-non-steam") {
+                    g.exe = path.display().to_string();
+                    if g.name.is_empty() {
+                        g.name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                     }
                 }
             });
@@ -1789,12 +1792,15 @@ impl Library {
         let mut go = false;
         let mut close = false;
         let mut found: Option<std::path::PathBuf> = None;
+        if let Some(p) = crate::file_dialog::take_path("install-folder-pick") {
+            apply_install_folder(dlg, ctx, p, &mut found);
+        }
         crate::client_look::modal(t, egui::Id::unique(("install", id))).show(ui.ctx(), |ui| {
             if w::client_menus(t) {
                 match install_client(ui, t, dlg, &name) {
                     Some(InstallAsk::Install) => go = true,
                     Some(InstallAsk::Cancel) => close = true,
-                    Some(InstallAsk::Folder) => choose_install_folder(dlg, ctx, &mut found),
+                    Some(InstallAsk::Folder) => crate::file_dialog::pick_folder(ui.ctx(), "install-folder-pick"),
                     None => {}
                 }
                 return;
@@ -1816,7 +1822,7 @@ impl Library {
                 w::radio_value(ui, t, &mut dlg.library, lib.clone(), w::body_m(t, label, t.text));
             }
             if w::button(ui, t, Some(icons::FOLDER), t!("Choose another folder…"), w::Kind::Ghost, w::Size::Sm).clicked() {
-                choose_install_folder(dlg, ctx, &mut found);
+                crate::file_dialog::pick_folder(ui.ctx(), "install-folder-pick");
             }
             if !dlg.versions.is_empty() {
                 // Each with its size, so an empty version (0 B) is plain to see.
@@ -2263,11 +2269,10 @@ fn install_client(ui: &mut Ui, t: &Theme, dlg: &mut InstallDialog, name: &str) -
     ask
 }
 
-/// "Choose another folder…" of the install window; `found` is set when the
-/// game is already in the picked one.
-fn choose_install_folder(dlg: &mut InstallDialog, ctx: &Ctx, found: &mut Option<std::path::PathBuf>) {
+/// Apply the folder picked from "Choose another folder…" of the install window;
+/// `found` is set when the game is already in the picked one.
+fn apply_install_folder(dlg: &mut InstallDialog, ctx: &Ctx, p: std::path::PathBuf, found: &mut Option<std::path::PathBuf>) {
     let id = dlg.app;
-    let Some(p) = rfd::FileDialog::new().pick_folder() else { return };
     // Picked its steamapps or the game's folder: the library.
     let p = local::library_root_of(&p);
     if local::game_in_library(&p, id).is_some() {

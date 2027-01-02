@@ -102,12 +102,65 @@ fn steamclient32(release: bool) -> Result<PathBuf> {
 fn package() -> Result {
     #[cfg(target_os = "macos")]
     return package_macos();
-    #[cfg(not(target_os = "macos"))]
-    package_windows()
+    #[cfg(target_os = "linux")]
+    return package_linux();
+    #[cfg(windows)]
+    return package_windows();
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    Err("packaging is not supported on this OS".into())
+}
+
+/// Linux: portable tarball with `steam-rs`, `libsteamclient.so`, `.desktop`
+/// entry, license, and SHA256SUMS.txt.
+#[cfg(target_os = "linux")]
+fn package_linux() -> Result {
+    let root = root();
+    let version = version(&root)?;
+    let arch = std::env::consts::ARCH;
+    println!("Packaging SteamInRust {version} for Linux ({arch})");
+
+    let pkg = root.join("target").join("package");
+    let bundle = pkg.join(format!("SteamInRust-{version}-linux-{arch}"));
+    let dist = pkg.join("dist");
+    let _ = fs::remove_dir_all(&pkg);
+    for dir in [&bundle, &dist] {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+
+    cargo(&root, &["build", "--release", "-p", "steam-rs", "-p", "steamclient"], &[], None)?;
+    let release = root.join("target").join("release");
+    copy(&release.join("steam-rs"), &bundle.join("steam-rs"))?;
+    copy(&release.join("libsteamclient.so"), &bundle.join("libsteamclient.so"))?;
+    copy(&root.join("LICENSE"), &bundle.join("LICENSE"))?;
+    copy(&root.join("README.md"), &bundle.join("README.md"))?;
+
+    let desktop = "[Desktop Entry]\nType=Application\nName=SteamInRust\nComment=A native Steam client written in Rust\nExec=steam-rs %u\nTerminal=false\nCategories=Game;\nMimeType=x-scheme-handler/steam;\n";
+    fs::write(bundle.join("steaminrust.desktop"), desktop).map_err(|e| e.to_string())?;
+
+    let archive = dist.join(format!("SteamInRust-{version}-linux-{arch}.tar.gz"));
+    let status = Command::new("tar")
+        .arg("-czf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&pkg)
+        .arg(bundle.file_name().unwrap())
+        .status()
+        .map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!("tar failed with {status}"));
+    }
+
+    let bytes = fs::read(&archive).map_err(|e| e.to_string())?;
+    let hash: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let name = archive.file_name().unwrap().to_string_lossy();
+    fs::write(dist.join("SHA256SUMS.txt"), format!("{hash}  {name}\n")).map_err(|e| e.to_string())?;
+    println!("{name:<44} {:>7.1} MB", bytes.len() as f64 / 1_048_576.0);
+    println!("Done: {}", dist.display());
+    Ok(())
 }
 
 /// Windows: the setup with the app inside, a portable zip and checksums.
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 fn package_windows() -> Result {
     let root = root();
     let version = version(&root)?;

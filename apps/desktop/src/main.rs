@@ -11,6 +11,7 @@ mod controller_fw;
 mod demo;
 mod diagnostics;
 mod dock;
+mod file_dialog;
 mod friends_window;
 mod image_cache;
 mod sized_images;

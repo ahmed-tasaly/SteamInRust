@@ -74,9 +74,11 @@ fn tray_picture(logo: ui::brand::Logo) -> Option<tray_icon::Icon> {
 impl Tray {
     pub fn new(ctx: &egui::Context, logo: ui::brand::Logo) -> Self {
         let (tx, rx) = mpsc::channel();
-        let icon = TrayIconBuilder::new()
-            .with_tooltip("SteamInRust")
-            .with_icon(tray_picture(logo).expect("valid icon"))
+        let mut builder = TrayIconBuilder::new().with_tooltip("SteamInRust");
+        if let Some(pic) = tray_picture(logo) {
+            builder = builder.with_icon(pic);
+        }
+        let icon = builder
             .build()
             .map_err(|e| tracing::warn!("tray icon unavailable: {e}"))
             .ok();
@@ -140,13 +142,20 @@ impl Tray {
 
 /// Keep the menu window alive (hidden when closed) and feed it fresh data.
 pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
-    let open = app.tray.menu.lock().unwrap().open;
-    let recent = if open && app.state.phase == client::state::Phase::LoggedIn { crate::bigpicture::screens::with_library(app, &mut Vec::new(), |lib, cx| lib.recent_installed(cx, RECENT)) } else { None };
-    app.tray.menu.lock().unwrap().data = MenuData { recent: recent.unwrap_or_default(), ..snapshot(app) };
-    // Created hidden right away, so even the first right-click is instant.
+    let open = app.tray.menu.lock().unwrap_or_else(|e| e.into_inner()).open;
+    if open {
+        let recent = if app.state.phase == client::state::Phase::LoggedIn { crate::bigpicture::screens::with_library(app, &mut Vec::new(), |lib, cx| lib.recent_installed(cx, RECENT)) } else { None };
+        app.tray.menu.lock().unwrap_or_else(|e| e.into_inner()).data = MenuData { recent: recent.unwrap_or_default(), ..snapshot(app) };
+    }
+    // On Linux (Wayland/SNI), creating a hidden always_on_top viewport at
+    // startup can cause compositor focus/positioning glitches; only show when open.
+    if cfg!(target_os = "linux") && !open {
+        return;
+    }
+    // Created hidden right away on Windows/macOS, so even the first right-click is instant.
     app.tray.created = true;
     let (pos, size) = {
-        let m = app.tray.menu.lock().unwrap();
+        let m = app.tray.menu.lock().unwrap_or_else(|e| e.into_inner());
         let size = vec2(MENU_W, m.height);
         (pos2((m.anchor.x - size.x).max(0.0), (m.anchor.y - size.y).max(0.0)), size)
     };
@@ -162,7 +171,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
         .with_inner_size(size);
     let (menu, tx) = (app.tray.menu.clone(), app.tray.tx.clone());
     ctx.show_viewport_deferred(ViewportId::from_hash_of(MENU_ID), builder, move |ui, _| {
-        let mut m = menu.lock().unwrap();
+        let mut m = menu.lock().unwrap_or_else(|e| e.into_inner());
         if !m.open {
             return;
         }

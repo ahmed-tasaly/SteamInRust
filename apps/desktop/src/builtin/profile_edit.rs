@@ -290,12 +290,15 @@ impl Profile {
                     if saving {
                         ui.add(egui::Spinner::new().size(t.typography.heading_s.size).color(t.accent));
                     } else if w::button(ui, t, Some(icons::IMAGE), t!("Upload your avatar"), w::Kind::Primary, w::Size::Md).clicked() {
-                        upload = rfd::FileDialog::new().add_filter(t!("Images").to_string(), &["jpg", "jpeg", "png"]).pick_file();
+                        crate::file_dialog::pick_file(ui.ctx(), "profile-upload-avatar", Some((&t!("Images"), &["jpg", "jpeg", "png"])));
                     }
                     ui.add(egui::Label::new(w::body_m(t, t!("Upload a JPEG or PNG at least 184 px square; Steam crops it to a square. An upload is saved right away."), t.text_dim)).wrap());
                 });
             });
         });
+        if let Some(path) = crate::file_dialog::take_path("profile-upload-avatar") {
+            upload = Some(path);
+        }
         if let Some(path) = upload {
             self.edit.pending += 1;
             ctx.send(Command::UploadAvatar { path });

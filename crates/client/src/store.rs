@@ -393,6 +393,24 @@ mod secrets {
         set("refresh-token", account, None)?;
         set("guard-data", account, None)
     }
+
+    pub fn get_app_secret(kind: &str) -> keyring::Result<Option<String>> {
+        get(kind, "app")
+    }
+
+    pub fn set_app_secret(kind: &str, value: Option<&str>) -> keyring::Result<()> {
+        set(kind, "app", value)
+    }
+}
+
+/// Read an application-level secret (such as a third-party API key) from the OS keyring.
+pub fn load_app_secret(kind: &str) -> Option<String> {
+    secrets::get_app_secret(kind).ok().flatten()
+}
+
+/// Save or delete an application-level secret in the OS keyring. Returns `false` if unavailable.
+pub fn save_app_secret(kind: &str, value: Option<&str>) -> bool {
+    secrets::set_app_secret(kind, value).is_ok()
 }
 
 #[cfg(test)]

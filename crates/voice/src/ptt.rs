@@ -153,7 +153,137 @@ mod platform {
     }
 }
 
-#[cfg(not(any(windows, target_vendor = "apple")))]
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::ffi::{CStr, c_char, c_int, c_uint, c_ulong, c_void};
+    use std::ptr::null;
+    use std::sync::{Mutex, OnceLock};
+
+    const RTLD_LAZY: c_int = 1;
+    const RTLD_LOCAL: c_int = 0;
+    const BUTTON2_MASK: c_uint = 1 << 9;
+
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    unsafe fn load_sym<T>(handle: *mut c_void, name: &CStr) -> Option<T> {
+        let ptr = unsafe { dlsym(handle, name.as_ptr()) };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { std::mem::transmute_copy(&ptr) })
+        }
+    }
+
+    struct X11Api {
+        x_open_display: unsafe extern "C" fn(name: *const c_char) -> *mut c_void,
+        x_default_root_window: unsafe extern "C" fn(display: *mut c_void) -> c_ulong,
+        x_keysym_to_keycode: unsafe extern "C" fn(display: *mut c_void, keysym: c_ulong) -> u8,
+        x_query_keymap: unsafe extern "C" fn(display: *mut c_void, keys_return: *mut [u8; 32]) -> c_int,
+        x_query_pointer: unsafe extern "C" fn(
+            display: *mut c_void,
+            w: c_ulong,
+            root_return: *mut c_ulong,
+            child_return: *mut c_ulong,
+            root_x: *mut c_int,
+            root_y: *mut c_int,
+            win_x: *mut c_int,
+            win_y: *mut c_int,
+            mask_return: *mut c_uint,
+        ) -> c_int,
+    }
+
+    unsafe impl Send for X11Api {}
+    unsafe impl Sync for X11Api {}
+
+    fn x11() -> Option<&'static X11Api> {
+        static API: OnceLock<Option<X11Api>> = OnceLock::new();
+        API.get_or_init(|| unsafe {
+            let handle = dlopen(c"libX11.so.6".as_ptr(), RTLD_LAZY | RTLD_LOCAL);
+            if handle.is_null() {
+                return None;
+            }
+            Some(X11Api {
+                x_open_display: load_sym(handle, c"XOpenDisplay")?,
+                x_default_root_window: load_sym(handle, c"XDefaultRootWindow")?,
+                x_keysym_to_keycode: load_sym(handle, c"XKeysymToKeycode")?,
+                x_query_keymap: load_sym(handle, c"XQueryKeymap")?,
+                x_query_pointer: load_sym(handle, c"XQueryPointer")?,
+            })
+        })
+        .as_ref()
+    }
+
+    struct Display(*mut c_void);
+    unsafe impl Send for Display {}
+
+    static DISPLAY: Mutex<Option<Display>> = Mutex::new(None);
+
+    pub(super) fn keysym(key: &str) -> Option<c_ulong> {
+        Some(match key {
+            "Space" => 0x0020,
+            "Tab" => 0xFF09,
+            "CapsLock" => 0xFFE5,
+            "Backquote" => 0x0060,
+            "LeftShift" => 0xFFE1,
+            "RightShift" => 0xFFE2,
+            "LeftCtrl" => 0xFFE3,
+            "RightCtrl" => 0xFFE4,
+            "LeftAlt" => 0xFFE9,
+            "RightAlt" => 0xFFEA,
+            k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphabetic() => k.as_bytes()[0].to_ascii_lowercase() as c_ulong,
+            k if k.len() == 1 && k.as_bytes()[0].is_ascii_digit() => k.as_bytes()[0] as c_ulong,
+            k => {
+                let n: c_ulong = k.strip_prefix('F')?.parse().ok()?;
+                if !(1..=20).contains(&n) {
+                    return None;
+                }
+                0xFFBE + n - 1
+            }
+        })
+    }
+
+    pub fn is_down(key: &str) -> bool {
+        if std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty()) {
+            return false;
+        }
+        let Some(api) = x11() else { return false };
+        let mut guard = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+        let dpy = match guard.as_ref() {
+            Some(d) => d.0,
+            None => {
+                let opened = unsafe { (api.x_open_display)(null()) };
+                if opened.is_null() {
+                    return false;
+                }
+                *guard = Some(Display(opened));
+                opened
+            }
+        };
+        if key == "MouseMiddle" {
+            let root = unsafe { (api.x_default_root_window)(dpy) };
+            let (mut r_ret, mut c_ret) = (0, 0);
+            let (mut rx, mut ry, mut wx, mut wy) = (0, 0, 0, 0);
+            let mut mask: c_uint = 0;
+            let ok = unsafe { (api.x_query_pointer)(dpy, root, &mut r_ret, &mut c_ret, &mut rx, &mut ry, &mut wx, &mut wy, &mut mask) };
+            return ok != 0 && (mask & BUTTON2_MASK) != 0;
+        }
+        let Some(sym) = keysym(key) else { return false };
+        let code = unsafe { (api.x_keysym_to_keycode)(dpy, sym) };
+        if code == 0 {
+            return false;
+        }
+        let mut keys = [0u8; 32];
+        unsafe { (api.x_query_keymap)(dpy, &mut keys) };
+        let idx = (code / 8) as usize;
+        let bit = 1u8 << (code % 8);
+        idx < keys.len() && (keys[idx] & bit) != 0
+    }
+}
+
+#[cfg(not(any(windows, target_vendor = "apple", target_os = "linux")))]
 mod platform {
     pub fn is_down(_key: &str) -> bool {
         false
@@ -181,5 +311,18 @@ mod tests {
     fn an_unknown_key_is_never_held() {
         assert!(!known("Nope"));
         assert!(!is_down("Nope"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_keysym_covers_keyboard_keys() {
+        for k in KEYS {
+            if !k.starts_with("Mouse") {
+                assert!(platform::keysym(k).is_some(), "{k}");
+            }
+        }
+        assert_eq!(platform::keysym("A"), Some(b'a' as _));
+        assert_eq!(platform::keysym("F1"), Some(0xFFBE));
+        assert_eq!(platform::keysym("F21"), None);
     }
 }

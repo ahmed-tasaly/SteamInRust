@@ -580,10 +580,11 @@ impl Admin {
                 ui.add_space(t.spacing.sm);
                 let b = ui.add_enabled_ui(can, |ui| crate::client_look::action(ui, t, Some(icons::IMAGE), t!("Change icon"), w::Kind::Secondary, w::Size::Md)).inner;
                 if allowed(b, can, &why).clicked() {
-                    if let Some(path) = rfd::FileDialog::new().add_filter(&*t!("Pictures"), &["png", "jpg", "jpeg", "gif"]).pick_file() {
-                        Self::send(ctx, g.id, AdminOp::SetAvatar { path });
-                        ctx.toast(t!("Uploading the new icon…"));
-                    }
+                    crate::file_dialog::pick_file(ui.ctx(), "group-set-avatar", Some((&t!("Pictures"), &["png", "jpg", "jpeg", "gif"])));
+                }
+                if let Some(path) = crate::file_dialog::take_path("group-set-avatar") {
+                    Self::send(ctx, g.id, AdminOp::SetAvatar { path });
+                    ctx.toast(t!("Uploading the new icon…"));
                 }
             });
             ui.add_space(t.spacing.xl);

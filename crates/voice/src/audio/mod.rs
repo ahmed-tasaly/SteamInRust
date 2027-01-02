@@ -7,7 +7,10 @@ mod platform;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod platform;
-#[cfg(not(any(windows, target_vendor = "apple")))]
+#[cfg(target_os = "linux")]
+#[path = "linux.rs"]
+mod platform;
+#[cfg(not(any(windows, target_vendor = "apple", target_os = "linux")))]
 #[path = "none.rs"]
 mod platform;
 
