@@ -619,6 +619,23 @@ impl SteamApp {
         });
     }
 
+    /// Read the Steam folders again and mark the games with a newer build out.
+    fn reload_local(&mut self) {
+        // `--no-local`: nothing of this PC's is shown.
+        if std::env::args().any(|a| a == "--no-local") {
+            return;
+        }
+        let fresh = match crate::demo::fake_library_path() {
+            Some(dir) => local::load_with(Some(dir), &[]),
+            None => client::store::load_local(Some(self.local.steam_root.clone())),
+        };
+        if let Ok(l) = fresh {
+            self.local = l;
+        }
+        let Some(apps) = self.state.apps.as_ref() else { return };
+        local::manage::mark_outdated(&mut self.local.games, |id, branch| apps.get(&id)?.branches.iter().find(|b| b.name == branch).map(|b| b.build_id));
+    }
+
     fn drain_events(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         let now = ctx.input(|i| i.time);
         while let Ok(e) = self.events.try_recv() {
@@ -746,14 +763,10 @@ impl SteamApp {
                 }
                 Event::GameStopped { .. } => {
                     self.overlay.game_stopped();
-                    let fresh = match crate::demo::fake_library_path() {
-                        Some(dir) => local::load_with(Some(dir), &[]),
-                        None => client::store::load_local(Some(self.local.steam_root.clone())),
-                    };
-                    if let Ok(l) = fresh {
-                        self.local = l;
-                    }
+                    self.reload_local();
                 }
+                // New build numbers: read the disk again and see what's behind.
+                Event::Apps(_) => self.reload_local(),
                 Event::Error(msg) => {
                     match self.launch_popup.as_mut().filter(|p| matches!(p.stage, crate::launch_popup::Stage::Launching)) {
                         Some(p) => p.stage = crate::launch_popup::Stage::Failed(msg.clone()),
@@ -897,11 +910,7 @@ impl SteamApp {
                     }
                 }
                 Action::OpenChat(id) => self.friends_window.show(crate::friends_window::Pane::Chat(id)),
-                Action::ReloadLocal => {
-                    if let Ok(l) = client::store::load_local(Some(self.local.steam_root.clone())) {
-                        self.local = l;
-                    }
-                }
+                Action::ReloadLocal => self.reload_local(),
                 Action::MarkRead(id) => {
                     self.state.unread.remove(&id);
                 }

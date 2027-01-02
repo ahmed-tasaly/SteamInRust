@@ -403,6 +403,8 @@ pub struct Library {
     started: HashMap<AppId, u64>,
     /// Installed build and branch per game, read from disk now and then.
     builds: HashMap<AppId, (std::time::Instant, u64, String)>,
+    /// Local screenshots cached for the current game/account/root so the page avoids `read_dir` every frame.
+    screenshots_cache: Option<((AppId, u32, std::path::PathBuf), std::time::Instant, Vec<local::screenshots::Shot>)>,
     reports: HashMap<AppId, VerifyReport>,
     pending: Option<String>,
     events: HashMap<AppId, news::EventsSlot>,
@@ -1285,6 +1287,8 @@ impl Library {
             return;
         }
         let Some(apps) = ctx.state.apps.as_ref() else { return };
+        // Updated since: the next build queues again.
+        self.auto_queued.retain(|id| ctx.local.games.iter().any(|g| g.app_id == *id && g.state == model::InstallState::UpdateRequired));
         let due: Vec<(AppId, std::path::PathBuf)> = ctx
             .local
             .games
@@ -2045,6 +2049,7 @@ impl Library {
         let t = ctx.theme.clone();
         self.cloud_conflict_dialog(ui, &t, ctx);
         self.move_window(ui, &t, ctx);
+        self.uninstall_several_window(ui, &t, ctx);
     }
 
     /// The game whose launch waits on an answer (a Steam Cloud conflict).
@@ -2283,6 +2288,14 @@ fn choose_install_folder(dlg: &mut InstallDialog, ctx: &Ctx, found: &mut Option<
     }
 }
 
+/// Games the Storage page asks to uninstall, until the question is answered.
+static UNINSTALL_ASK: Mutex<Vec<AppId>> = Mutex::new(Vec::new());
+
+/// Ask whether to uninstall these games.
+pub(crate) fn request_uninstall(ids: Vec<AppId>) {
+    *UNINSTALL_ASK.lock().unwrap_or_else(|e| e.into_inner()) = ids;
+}
+
 /// A game being uninstalled in the background.
 struct Uninstalling {
     name: String,
@@ -2291,6 +2304,74 @@ struct Uninstalling {
 }
 
 impl Library {
+    /// "Uninstall" on the Storage page: one question for all ticked games,
+    /// then one after the other in the background.
+    fn uninstall_several_window(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+        let ids = UNINSTALL_ASK.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if ids.is_empty() {
+            return;
+        }
+        let games: Vec<InstalledGame> = ctx.local.games.iter()
+            .filter(|g| ids.contains(&g.app_id) && !self.uninstalling.contains_key(&g.app_id))
+            .cloned()
+            .collect();
+        if games.is_empty() {
+            request_uninstall(Vec::new());
+            return;
+        }
+        let running = games.iter().any(|g| ctx.state.playing == Some(g.app_id) || local::relocate::is_moving(g.app_id));
+        let updating = games.iter().find(|g| {
+            let downloading = ctx.state.downloads.get(&g.app_id).is_some_and(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed));
+            downloading || ctx.state.download_queue.contains(&g.app_id)
+        });
+        let mut close = false;
+        let shown = crate::client_look::modal(t, egui::Id::unique("uninstall-several")).show(ui.ctx(), |ui| {
+            ui.set_width(460.0);
+            crate::client_look::title(ui, t, w::heading_s(t, t!("Uninstall {n} games?", n = games.len()), t.text));
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                for g in &games {
+                    ui.add(egui::Label::new(w::body_m(t, format!("{}  ·  {}", g.name, ui::bytes(g.size_on_disk)), t.text)).truncate());
+                }
+            });
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(w::body_s(t, t!("Saves kept inside the game folder are deleted too. Steam Cloud saves aren't affected."), t.text_faint)).wrap());
+            if running {
+                ui.label(w::body_m(t, format!("{}  {}", icons::WARNING, t!("Close the game first.")), t.away));
+            }
+            if let Some(g) = updating {
+                ui.label(w::body_m(t, format!("{}  {}: {}", icons::WARNING, g.name, t!("Updating")), t.away));
+            }
+            ui.add_space(12.0);
+            crate::client_look::button_row(ui, t, |ui| {
+                let go = ui.add_enabled_ui(!running && updating.is_none(), |ui| crate::client_look::action(ui, t, Some(icons::TRASH), t!("Uninstall"), w::Kind::Danger, w::Size::Md)).inner.clicked();
+                if go {
+                    let mut work = Vec::new();
+                    for g in &games {
+                        let job = Uninstalling { name: g.name.clone(), progress: Arc::new(Progress::default()), result: Arc::new(Mutex::new(None)) };
+                        work.push((g.clone(), job.progress.clone(), job.result.clone()));
+                        self.uninstalling.insert(g.app_id, job);
+                    }
+                    let egui_ctx = ui.ctx().clone();
+                    std::thread::spawn(move || {
+                        for (game, progress, result) in work {
+                            let r = local::manage::uninstall_with(&game, &progress);
+                            *result.lock().unwrap() = Some(r);
+                            egui_ctx.request_repaint();
+                        }
+                    });
+                    close = true;
+                }
+                if crate::client_look::action(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md).clicked() {
+                    close = true;
+                }
+            });
+        });
+        if close || shown.should_close() {
+            request_uninstall(Vec::new());
+        }
+    }
+
     /// Report uninstalls that ended, and refresh the installed games.
     fn finish_uninstalls(&mut self, ctx: &mut Ctx) {
         let done: Vec<AppId> = self.uninstalling.iter().filter(|(_, j)| j.result.lock().unwrap().is_some()).map(|(id, _)| *id).collect();

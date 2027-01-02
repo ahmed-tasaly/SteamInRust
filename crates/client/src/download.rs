@@ -966,19 +966,11 @@ fn write_app_manifest(req: &InstallRequest, app: &OwnedApp, install_dir: &str, d
         }
         installed = installed.with_obj(&depot.to_string(), d);
     }
-    let mut user = vdf::Obj::default().with("language", &req.language);
-    if req.branch != "public" {
-        user = user.with("BetaKey", &req.branch);
-    }
-    // Another system's version (Windows through Steam Play on a Mac):
-    // recorded like Steam does for Proton.
-    if os != model::THIS_OS {
-        user = user.with("platform_override_source", os).with("platform_override_dest", model::THIS_OS);
-    }
     let manifest_path = req.library.join("steamapps").join(format!("appmanifest_{}.acf", app.app_id));
     let old_doc = std::fs::read_to_string(&manifest_path).ok().and_then(|t| vdf::parse(&t).ok());
     let old_state = old_doc.as_ref().and_then(|d| d.obj("AppState"));
     let old_str = |k: &str| old_state.and_then(|s| s.str(k)).map(String::from);
+    let config = |key: &str| app_config(old_state.and_then(|s| s.obj(key)), req, os);
     let mut state = vdf::Obj::default()
         .with("appid", app.app_id.to_string())
         .with("universe", "1");
@@ -1014,14 +1006,48 @@ fn write_app_manifest(req: &InstallRequest, app: &OwnedApp, install_dir: &str, d
     if !shared.is_empty() {
         state = state.with_obj("SharedDepots", shared.iter().fold(vdf::Obj::default(), |o, (d, from)| o.with(&d.to_string(), from.to_string())));
     }
-    let state = state.with_obj("UserConfig", user.clone()).with_obj("MountedConfig", user);
+    let state = state.with_obj("UserConfig", config("UserConfig")).with_obj("MountedConfig", config("MountedConfig"));
     let doc = vdf::Obj::default().with_obj("AppState", state);
     std::fs::write(manifest_path, vdf::write(&doc))
+}
+
+/// `UserConfig` / `MountedConfig` of the app manifest: what this download
+/// decides, over what was there. The rest stays, above all `optionaldlc`:
+/// without it Steam's client takes those DLC for unwanted, deletes their
+/// files and later downloads them all over again.
+fn app_config(old: Option<&vdf::Obj>, req: &InstallRequest, os: &str) -> vdf::Obj {
+    let ours = ["language", "BetaKey", "platform_override_source", "platform_override_dest"];
+    let mut config = old.cloned().unwrap_or_default();
+    config.0.retain(|(k, _)| !ours.iter().any(|o| k.eq_ignore_ascii_case(o)));
+    // A DLC turned off here is no longer wanted there either.
+    for (_, value) in config.0.iter_mut().filter(|(k, _)| k.eq_ignore_ascii_case("optionaldlc")) {
+        if let vdf::Value::Str(list) = value {
+            *list = list.split(',').filter(|id| !id.trim().parse().is_ok_and(|id: AppId| req.skip_dlc.contains(&id))).collect::<Vec<_>>().join(",");
+        }
+    }
+    config = config.with("language", &req.language);
+    if req.branch != "public" {
+        config = config.with("BetaKey", &req.branch);
+    }
+    // Another system's version (Windows through Steam Play on a Mac):
+    // recorded like Steam does for Proton.
+    if os != model::THIS_OS {
+        config = config.with("platform_override_source", os).with("platform_override_dest", model::THIS_OS);
+    }
+    config
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_update_keeps_the_optional_dlc_wanted() {
+        let old = vdf::Obj::default().with("language", "german").with("optionaldlc", "11,12").with("BetaKey", "old");
+        let req = InstallRequest { app_id: 1, library: ".".into(), steam_root: ".".into(), branch: "public".into(), language: "english".into(), skip_dlc: vec![12], add_dlc: vec![], os: String::new(), auto: false, check: false };
+        let new = app_config(Some(&old), &req, model::THIS_OS);
+        assert_eq!((new.str("optionaldlc"), new.str("language"), new.str("BetaKey")), (Some("11"), Some("english"), None));
+    }
 
     #[test]
     fn checks_the_library_can_be_written_before_downloading() {

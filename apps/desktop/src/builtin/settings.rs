@@ -280,6 +280,7 @@ impl Extension for Settings {
                     }),
                     Section::Overlay => overlay(ui, &t, ctx, &self.flags),
                     Section::Controller => controller_section(ui, &t, &self.controller_fw),
+                    Section::Folders if t.is_client(ui::theme::Area::Settings) => self.storage.show_client(ui, &t, ctx.local),
                     Section::Folders => {
                         folders(ui, &t, ctx);
                         self.storage.show(ui, &t, ctx.local);

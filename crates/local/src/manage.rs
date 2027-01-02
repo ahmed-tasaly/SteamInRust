@@ -368,6 +368,15 @@ fn depot_manifests_only_for(game: &InstalledGame) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_newer_build_is_an_update() {
+        assert!(super::is_outdated(10, Some(11)));
+        assert!(!super::is_outdated(11, Some(11)));
+        assert!(!super::is_outdated(11, Some(10)));
+        assert!(!super::is_outdated(0, Some(11)));
+        assert!(!super::is_outdated(10, None));
+    }
+
     use super::*;
 
     #[test]
@@ -645,6 +654,25 @@ pub fn delete_workshop_files(item: &WorkshopItem) -> Result<(), String> {
 pub fn installed_build(game: &InstalledGame) -> (u64, String) {
     static CACHE: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, (Option<std::time::SystemTime>, u64, (u64, String))>>> = std::sync::Mutex::new(None);
     cached_read(&CACHE, &manifest_file(game), parse_installed_build)
+}
+
+/// Mark installed games that have a newer build than the one on disk, so they
+/// are listed (and queued) as updates. Steam's client writes that into the
+/// manifest itself; without it running nothing else would. `latest` gives the
+/// newest build of a game's branch.
+pub fn mark_outdated(games: &mut [InstalledGame], latest: impl Fn(AppId, &str) -> Option<u64>) {
+    for game in games.iter_mut().filter(|g| g.state == model::InstallState::Installed) {
+        let (build, branch) = installed_build(game);
+        if is_outdated(build, latest(game.app_id, &branch)) {
+            game.state = model::InstallState::UpdateRequired;
+        }
+    }
+}
+
+/// Only newer counts: the saved library shown at start-up may be older than
+/// what is already installed.
+fn is_outdated(installed: u64, latest: Option<u64>) -> bool {
+    installed != 0 && latest.is_some_and(|l| l > installed)
 }
 
 fn parse_installed_build(text: Option<String>) -> (u64, String) {
